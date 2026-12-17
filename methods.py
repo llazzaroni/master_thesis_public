@@ -228,10 +228,9 @@ def feature_augmentation(
     The augmented design has one shared block, one block for each source
     environment, and one target-specific block.  A row from environment ``e``
     activates the shared block and its own environment block.  Target rows
-    activate the shared and target blocks.  OLS is fitted in this expanded
-    space, but the returned model is compressed to the target-space predictor
-    ``w_shared + w_target`` so it can be evaluated and saved like every other
-    linear model.
+    activate the shared and target blocks.  A five-value ridge grid is chosen
+    by generalized cross-validation; the returned predictor is compressed to
+    ``w_shared + w_target``.
     """
     if loss != "mse":
         raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
@@ -239,6 +238,10 @@ def feature_augmentation(
         raise ValueError(
             f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
         )
+    try:
+        from sklearn.linear_model import Ridge, RidgeCV
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("feature_augmentation requires scikit-learn") from error
 
     source_names = tuple(sorted(task.source_environments))
     if not source_names:
@@ -250,8 +253,8 @@ def feature_augmentation(
     target_block = len(source_names) + 1
     total_dimension = (target_block + 1) * dimension
 
-    augmented_x: list[np.ndarray] = []
-    augmented_y: list[np.ndarray] = []
+    source_designs: list[np.ndarray] = []
+    source_outcomes: list[np.ndarray] = []
     for source_block, source_name in enumerate(source_names, start=1):
         environment = task.source_environments[source_name]
         source_x, source_y = _validate_regression_data(environment.x, environment.y)
@@ -260,16 +263,18 @@ def feature_augmentation(
         design = np.zeros((source_x.shape[0], total_dimension), dtype=np.float64)
         design[:, :dimension] = source_x
         design[:, source_block * dimension:(source_block + 1) * dimension] = source_x
-        augmented_x.append(design)
-        augmented_y.append(source_y)
+        source_designs.append(design)
+        source_outcomes.append(source_y)
 
     target_design = np.zeros((target_x.shape[0], total_dimension), dtype=np.float64)
     target_design[:, :dimension] = target_x
     target_design[:, target_block * dimension:(target_block + 1) * dimension] = target_x
-    augmented_x.append(target_design)
-    augmented_y.append(target_y)
-
-    augmented_coefficients = np.linalg.pinv(np.concatenate(augmented_x)) @ np.concatenate(augmented_y)
+    source_design = np.concatenate(source_designs)
+    source_outcome = np.concatenate(source_outcomes)
+    full_design = np.concatenate((source_design, target_design))
+    full_outcome = np.concatenate((source_outcome, target_y))
+    alpha = _ridge_alpha(full_design, full_outcome, RidgeCV, num_alphas=5)
+    augmented_coefficients = Ridge(alpha=alpha, fit_intercept=False).fit(full_design, full_outcome).coef_
     target_coefficients = (
         augmented_coefficients[:dimension]
         + augmented_coefficients[target_block * dimension:(target_block + 1) * dimension]
@@ -464,11 +469,11 @@ def random_ridge(
     return LinearModel(coefficients=np.column_stack((target_beta, *source_betas)) @ weights)
 
 
-def _ridge_alpha(x: np.ndarray, y: np.ndarray, RidgeCV) -> float:
+def _ridge_alpha(x: np.ndarray, y: np.ndarray, RidgeCV, *, num_alphas: int = 31) -> float:
     """Tune a scale-aware ridge penalty by deterministic generalized CV."""
     scale = float(np.trace(x.T @ x) / x.shape[1])
     scale = scale if np.isfinite(scale) and scale > 0 else 1.0
-    alphas = scale * np.logspace(-7, 5, 31)
+    alphas = scale * np.logspace(-7, 5, num_alphas)
     return float(RidgeCV(alphas=alphas, fit_intercept=False, gcv_mode="svd").fit(x, y).alpha_)
 
 

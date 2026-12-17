@@ -47,7 +47,8 @@ headered numeric CSV files through `--experiment csv`.
 - `target_only_ols`: OLS on the selected labelled target rows.
 - `feature_augmentation`: Daumé III's supervised multi-source feature
   augmentation.  It uses a shared block, one block for each source
-  environment, and a target-specific block.
+  environment, and a target-specific block.  A five-value, scale-adaptive
+  ridge grid is selected by generalized cross-validation.
 - `mixed_risk`: the population-tuned synthetic-only mixed-risk estimator.  It
   raises `NotImplementedError` in general CSV experiments until a
   data-driven tuning rule is added.

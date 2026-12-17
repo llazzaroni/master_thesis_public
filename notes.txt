@@ -1,11 +1,11 @@
 python -m run_training \
   --experiment theoretical \
   --output-dir /cluster/scratch/llazzaroni/theretical_v3 \
-  --methods groupdro \
+  --methods random_ridge \
   --seed 42 \
   --subset-seed 7
 
-source_only_ols target_only_ols groupdro
+source_only_ols target_only_ols groupdro feature_augmentation mixed_risk hypothesis_transfer_rls gart translasso random_ridge tradaboost_r2
 
 python -m run_scoring \
   --experiment theoretical \
