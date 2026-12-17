@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from adaptation_loop import iter_adaptation_tasks
+from adaptation_loop import iter_adaptation_tasks, target_budgets
 from data_loading import Environment, EnvironmentSet
 from experiment_runner import Evaluation, load_experiment, run_experiment, save_experiment
 from methods import ALGORITHMS, SOURCE_ONLY_METHOD_NAMES
@@ -137,7 +137,7 @@ def run_theoretical_experiment(
     for dataset in data.datasets:
         train, test = _environment_sets(dataset)
         environment_sets.append((dataset, train, test))
-        budget_grid = theoretical_target_budgets(data.dimension, dataset.target_train.x.shape[0])
+        budget_grid = target_budgets(data.dimension, dataset.target_train.x.shape[0])
         task_lists.append(list(iter_adaptation_tasks(train, n_subsets=n_subsets, seed=subset_seed, budgets=budget_grid)))
     print("Starting model fitting.", flush=True)
     training_progress = _ProgressBar("Training", _expected_evaluations(task_lists, methods))
@@ -273,22 +273,6 @@ def _expected_bootstraps(
             budgets_by_target.setdefault(task.target_name, set()).add(task.budget)
         score_calls += sum(2 * min(3, max(0, len(budgets) - 1)) for budgets in budgets_by_target.values())
     return max(1, score_calls * len(methods) * bootstrap_replicates)
-
-
-def theoretical_target_budgets(dimension: int, target_train_size: int) -> tuple[int, ...]:
-    """Return d/2, 3d/2, 3d, 6d, ... with a final full-data budget."""
-    if dimension < 1 or target_train_size < 1:
-        raise ValueError("dimension and target_train_size must be positive")
-    first = max(1, (dimension + 1) // 2)
-    second = max(first + 1, (3 * dimension + 1) // 2)
-    values: list[int] = []
-    budget = first
-    while budget < target_train_size:
-        values.append(budget)
-        budget = second if budget == first else budget * 2
-    if not values or values[-1] != target_train_size:
-        values.append(target_train_size)
-    return tuple(values)
 
 
 class _ProgressBar:

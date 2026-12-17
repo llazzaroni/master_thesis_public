@@ -30,7 +30,7 @@ class AdaptationTask:
 
 
 def target_budgets(feature_dimension: int, target_train_size: int) -> tuple[int, ...]:
-    """Return ``ceil(d / 2), 2 * ceil(d / 2), ...`` capped at train size.
+    """Return ``ceil(d / 2), ceil(3d / 2), 3d, 6d, ...`` capped at train size.
 
     The ceiling makes the requested half-dimension starting budget usable when
     the number of features is odd.  The final full-training-set budget appears
@@ -40,14 +40,16 @@ def target_budgets(feature_dimension: int, target_train_size: int) -> tuple[int,
         raise ValueError("feature_dimension must be positive")
     if target_train_size < 1:
         raise ValueError("target_train_size must be positive")
-    budget = max(1, math.ceil(feature_dimension / 2))
+    first = max(1, math.ceil(feature_dimension / 2))
+    second = max(first + 1, math.ceil(3 * feature_dimension / 2))
     budgets: list[int] = []
+    budget = first
     while True:
         capped_budget = min(budget, target_train_size)
         budgets.append(capped_budget)
         if capped_budget == target_train_size:
             return tuple(budgets)
-        budget *= 2
+        budget = second if budget == first else 2 * budget
 
 
 def iter_adaptation_tasks(
