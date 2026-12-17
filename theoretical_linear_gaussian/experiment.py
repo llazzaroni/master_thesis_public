@@ -103,7 +103,7 @@ def run_theoretical_experiment(
         raise ValueError(f"Unknown methods: {sorted(missing)}")
     output_path = Path(output_file)
     method_output_dir = Path(per_method_output_dir) if per_method_output_dir is not None else None
-    if append and method_output_dir is not None and method_output_dir.exists():
+    if append and method_output_dir is not None and any(method_output_dir.glob("*.npz")):
         print(f"Loading existing per-method loss artifacts: {method_output_dir}", flush=True)
         existing = load_experiment(method_output_dir, method_names=methods)
         print(f"Loaded {len(existing)} existing evaluations.", flush=True)

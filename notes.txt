@@ -1,9 +1,9 @@
 python -m run_training \
   --experiment theoretical \
   --output-dir /cluster/scratch/llazzaroni/theretical_v3 \
-  --methods source_only_ols target_only_ols \                                         
-  --seed 42 \                                                    
-  --subset-seed 7  
+  --methods source_only_ols target_only_ols \
+  --seed 42 \
+  --subset-seed 7
 
 python -m run_scoring \
   --experiment theoretical \
