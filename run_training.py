@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
+import time
 
 from adaptation_loop import iter_adaptation_tasks, iter_tasks_from_directory
 from data_loading import (
@@ -13,6 +15,7 @@ from data_loading import (
     load_test_environments,
 )
 from experiment_runner import run_experiment, save_experiment
+from methods import SOURCE_ONLY_METHOD_NAMES
 from theoretical_linear_gaussian.experiment import run_theoretical_experiment
 
 
@@ -77,7 +80,7 @@ def main() -> None:
             seed=args.subset_seed, split_seed=args.seed, split_file=args.split_file,
             train_fraction=args.train_fraction,
         )
-        evaluations = run_experiment(tasks, test, args.methods)
+        evaluations = _run_with_training_progress(tasks, test, args.methods)
         destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
         for destination, method in zip(destinations, args.methods if args.output_dir is not None else [None], strict=True):
             saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]
@@ -123,7 +126,7 @@ def _run_causal_chamber_response(args: argparse.Namespace, response: str,
         "seed": args.seed, "subset_seed": args.subset_seed,
         "train_fraction": args.train_fraction, "max_rows_per_environment": 1000,
     }
-    evaluations = run_experiment(
+    evaluations = _run_with_training_progress(
         iter_adaptation_tasks(train, n_subsets=args.n_subsets, seed=args.subset_seed),
         test, args.methods,
     )
@@ -139,6 +142,52 @@ def _run_causal_chamber_response(args: argparse.Namespace, response: str,
         save_experiment(destination, saved, loss="mse", optimizer="pseudoinverse")
         _write_metadata(destination, metadata)
         print(f"Saved loss artifact to {destination}.")
+
+
+def _run_with_training_progress(tasks, test, methods: list[str]):
+    """Materialize a deterministic schedule once to report true fit progress."""
+    scheduled = list(tasks)
+    target_count = len({task.target_name for task in scheduled})
+    source_only_count = len(set(methods) & SOURCE_ONLY_METHOD_NAMES) * target_count
+    target_adaptive_count = len([method for method in methods if method not in SOURCE_ONLY_METHOD_NAMES]) * len(scheduled)
+    progress = _ProgressBar("Training", source_only_count + target_adaptive_count)
+    evaluations = run_experiment(
+        scheduled, test, methods, on_evaluation=lambda _evaluation: progress.update(),
+    )
+    progress.close()
+    return evaluations
+
+
+class _ProgressBar:
+    def __init__(self, label: str, total: int) -> None:
+        self.label, self.total, self.count = label, max(1, total), 0
+        self.start = self.last = time.monotonic()
+        self._render(True)
+
+    def update(self) -> None:
+        self.count += 1
+        self._render(False)
+
+    def close(self) -> None:
+        self._render(True)
+        sys.stdout.write("\n")
+
+    def _render(self, force: bool) -> None:
+        now = time.monotonic()
+        if not force and now - self.last < .2:
+            return
+        self.last = now
+        completed = min(self.count, self.total)
+        elapsed = now - self.start
+        eta = elapsed / completed * (self.total - completed) if completed else None
+        width = 24
+        filled = int(width * completed / self.total)
+        clock = "--:--" if eta is None else f"{round(eta) // 60:02d}:{round(eta) % 60:02d}"
+        sys.stdout.write(
+            f"\r{self.label}: [{'#' * filled}{'.' * (width - filled)}] "
+            f"{completed}/{self.total} elapsed {round(elapsed) // 60:02d}:{round(elapsed) % 60:02d} ETA {clock}"
+        )
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
