@@ -75,7 +75,10 @@ layout through `--experiment causal_chamber`.
   (2022).  It ranks sources by screened marginal contrasts, builds nested
   source-set candidates, applies two-stage Lasso bias correction, then uses
   Q-aggregation on a held-out deterministic target split.  Unlike the OLS
-  methods, it uses scikit-learn Lasso and Lasso cross-validation internally.
+  methods, it uses RMS-standardized scikit-learn Lasso and Lasso
+  cross-validation internally. With many source environments, it evaluates
+  ranked source-prefix sizes `1, 2, 4, ...` and the full set rather than every
+  prefix, keeping per-task runtime logarithmic in the number of sources.
 - `random_ridge`: multi-source random-coefficient ridge transfer.  It fits a
   source-GCV-tuned ridge model per source and a five-fold target-CV ridge model;
   it learns unconstrained source and target mixing weights from cross-fitted

@@ -471,13 +471,20 @@ def translasso(
                    for name in source_names]
     if any(x.shape[1] != target_x.shape[1] for x, _ in source_data):
         raise ValueError("All source and target environments must share a feature dimension")
+    # The released glmnet implementation standardizes predictors.  The root
+    # framework has no intercept, so use RMS scaling only (not centering) to
+    # preserve the same linear model while preventing a large-unit Causal
+    # Chamber feature from stalling coordinate descent.
+    feature_scale = _translasso_feature_scale(target_x, source_data)
+    target_x = target_x / feature_scale
+    source_data = [(x / feature_scale, y) for x, y in source_data]
     train_rows, aggregation_rows = _translasso_target_split(task)
     x_target, y_target = target_x[train_rows], target_y[train_rows]
     x_aggregate, y_aggregate = target_x[aggregation_rows], target_y[aggregation_rows]
     lambda_constant = _translasso_lambda_constant(x_target, y_target, LassoCV)
     source_ranking = _translasso_rank_sources(x_target, y_target, source_data)
     candidates = [_translasso_oracle(x_target, y_target, [], source_data, lambda_constant, Lasso)]
-    for size in range(1, len(source_ranking) + 1):
+    for size in _translasso_candidate_sizes(len(source_ranking)):
         selected = source_ranking[:size]
         candidates.append(
             _translasso_oracle(x_target, y_target, selected, source_data, lambda_constant, Lasso)
@@ -486,9 +493,10 @@ def translasso(
     for candidate in candidates:
         if not any(np.allclose(candidate, existing, rtol=0.0, atol=1e-12) for existing in unique_candidates):
             unique_candidates.append(candidate)
-    return LinearModel(coefficients=_translasso_q_aggregate(
+    standardized_coefficients = _translasso_q_aggregate(
         np.column_stack(unique_candidates), x_aggregate, y_aggregate
-    ))
+    )
+    return LinearModel(coefficients=standardized_coefficients / feature_scale)
 
 
 def random_ridge(
@@ -591,8 +599,37 @@ def _translasso_lambda_constant(x: np.ndarray, y: np.ndarray, LassoCV) -> float:
         return 1.0
     alphas = np.linspace(1.0, 0.1, 20) * base
     fit = LassoCV(alphas=alphas, cv=min(5, count), fit_intercept=False,
-                  random_state=0, max_iter=20_000).fit(x, y)
+                  random_state=0, max_iter=2_000, tol=1e-3).fit(x, y)
     return float(fit.alpha_ / base)
+
+
+def _translasso_feature_scale(
+    target_x: np.ndarray, source_data: list[tuple[np.ndarray, np.ndarray]],
+) -> np.ndarray:
+    """Common RMS feature scale for target and every candidate source set."""
+    all_x = np.concatenate((target_x, *(x for x, _ in source_data)))
+    scale = np.sqrt(np.mean(all_x ** 2, axis=0))
+    scale[scale < 1e-12] = 1.0
+    return scale
+
+
+def _translasso_candidate_sizes(source_count: int) -> tuple[int, ...]:
+    """Use logarithmically many ranked source prefixes, retaining the full set.
+
+    The paper evaluates every prefix when there are few sources.  With dozens
+    of Causal Chamber environments that becomes quadratic in pooled source
+    rows per target task.  Powers of two retain the same small/medium/full
+    transfer range with logarithmic cost.
+    """
+    if source_count < 1:
+        return ()
+    sizes: list[int] = []
+    size = 1
+    while size < source_count:
+        sizes.append(size)
+        size *= 2
+    sizes.append(source_count)
+    return tuple(sizes)
 
 
 def _translasso_rank_sources(x_target: np.ndarray, y_target: np.ndarray,
@@ -614,12 +651,12 @@ def _translasso_oracle(x_target: np.ndarray, y_target: np.ndarray, selected_sour
     dimension = x_target.shape[1]
     target_alpha = lambda_constant * np.sqrt(2.0 * np.log(max(dimension, 2)) / x_target.shape[0])
     if not selected_sources:
-        return Lasso(alpha=target_alpha, fit_intercept=False, max_iter=20_000).fit(x_target, y_target).coef_
+        return Lasso(alpha=target_alpha, fit_intercept=False, max_iter=2_000, tol=1e-3).fit(x_target, y_target).coef_
     source_x = np.concatenate([source_data[index][0] for index in selected_sources])
     source_y = np.concatenate([source_data[index][1] for index in selected_sources])
     source_alpha = lambda_constant * np.sqrt(2.0 * np.log(max(dimension, 2)) / source_x.shape[0])
-    initial = Lasso(alpha=source_alpha, fit_intercept=False, max_iter=20_000).fit(source_x, source_y).coef_
-    correction = Lasso(alpha=target_alpha, fit_intercept=False, max_iter=20_000).fit(
+    initial = Lasso(alpha=source_alpha, fit_intercept=False, max_iter=2_000, tol=1e-3).fit(source_x, source_y).coef_
+    correction = Lasso(alpha=target_alpha, fit_intercept=False, max_iter=2_000, tol=1e-3).fit(
         x_target, y_target - x_target @ initial
     ).coef_
     return initial + correction

@@ -11,7 +11,7 @@ python -m run_training \
   --response all \
   --split-file /cluster/scratch/llazzaroni/causal_chamber/splits.json \
   --output-dir /cluster/scratch/llazzaroni/causal_chamber \
-  --methods gart \
+  --methods pseudo_lasso_centered \
   --seed 42 \
   --subset-seed 7
 
