@@ -1,0 +1,38 @@
+python -m run_training \
+  --experiment theoretical \
+  --output-file results/theoretical_v3/losses.npz \
+  --methods source_only_ols target_only_ols groupdro feature_augmentation mixed_risk hypothesis_transfer_rls gart translasso random_ridge tradaboost_r2 \
+  --seed 42 \
+  --subset-seed 7
+
+python -m run_training \
+  --experiment theoretical \
+  --output-file results/theoretical_v3/losses.npz \
+  --methods groupdro \
+  --seed 42 \
+  --subset-seed 7
+
+python -m run_scoring \
+  --experiment theoretical \
+  --loss-file results/theoretical_v3/losses.npz \
+  --metadata-file results/theoretical_v3/losses.metadata.json \
+  --score-file results/theoretical_v3/scores.json \
+  --aggregate-file results/theoretical_v3/aggregate_scores.json \
+  --bootstrap-replicates 500 \
+  --seed 42
+
+python -m run_scoring \
+  --experiment theoretical \
+  --loss-dir results/theoretical_v3/losses \
+  --methods gart \
+  --score-file results/theoretical_v3/scores.json \
+  --aggregate-file results/theoretical_v3/aggregate_scores.json \
+  --bootstrap-replicates 500 \
+  --seed 42
+
+python -m run_plots \
+  --experiment theoretical \
+  --loss-dir results/theoretical_v3/losses \
+  --score-file results/theoretical_v3/scores.json \
+  --aggregate-file results/theoretical_v3/aggregate_scores.json \
+  --output-dir results/theoretical_v3/plots

@@ -10,9 +10,151 @@ Use Python 3.10 or newer.
 python -m venv .venv
 source .venv/bin/activate
 pip install numpy scipy scikit-learn pandas matplotlib torch Pillow
+pip install -r requirements.txt
 ```
 
 Run the commands below from the repository root. Results are written to caller-specified directories and are excluded from Git.
+
+## Modular Linear-Regression Adaptation Experiments
+
+The root-level modules implement reusable leave-one-environment-out
+adaptation experiments.  At each task, one environment is target, all other
+environments are sources, and the target training data are sampled
+deterministically at every requested budget.  The target test set is never
+used during training or method selection.
+
+The workflow is deliberately split into three stages.  New training runs use
+one immutable loss artifact per method, so methods can be fitted independently
+without loading or rewriting one another's test losses:
+
+1. `run_training` fits methods and writes one compressed loss artifact.
+2. `run_scoring` bootstraps headroom support and computes aggregate point
+   scores from that artifact.
+3. `run_plots` renders figures from the saved artifacts alone.
+
+This separation means scoring or figures can be changed without retraining.
+All stages are available for `--experiment theoretical`; training can also use
+headered numeric CSV files through `--experiment csv`.
+
+### Available methods
+
+- `source_only_ols`: OLS on all source rows.  It is fitted only once per
+  target environment because it does not depend on the target subset.
+- `groupdro`: source-only GroupDRO over the individual source environments.
+  It minimizes their worst empirical MSE with an L2 penalty selected using
+  source-only held-out worst-group loss.  Like source-only OLS, it is fitted
+  once per target environment and reused at all target budgets and subsets.
+- `target_only_ols`: OLS on the selected labelled target rows.
+- `feature_augmentation`: Daumé III's supervised multi-source feature
+  augmentation.  It uses a shared block, one block for each source
+  environment, and a target-specific block.
+- `mixed_risk`: the population-tuned synthetic-only mixed-risk estimator.  It
+  raises `NotImplementedError` in general CSV experiments until a
+  data-driven tuning rule is added.
+- `hypothesis_transfer_rls`: biased regularized least squares from
+  Kuzborskij & Orabona (2013).  It averages the per-source OLS hypotheses and
+  chooses a target correction ridge parameter by target-only leave-one-out
+  MSE.
+- `gart`: the low-dimensional plug-in Guided Adversarial Robust Transfer
+  estimator of Xiong, Guo, and Cai.  It combines per-source OLS hypotheses
+  through a target-guided constrained mixture, with deterministic two-fold
+  target cross-fitting.  The paper's high-dimensional Lasso site estimators
+  are replaced here by OLS because this framework currently supports only
+  pseudoinverse linear regression.
+- `translasso`: the adaptive multi-source Trans-Lasso of Li, Cai, and Li
+  (2022).  It ranks sources by screened marginal contrasts, builds nested
+  source-set candidates, applies two-stage Lasso bias correction, then uses
+  Q-aggregation on a held-out deterministic target split.  Unlike the OLS
+  methods, it uses scikit-learn Lasso and Lasso cross-validation internally.
+- `random_ridge`: multi-source random-coefficient ridge transfer.  It fits a
+  separately tuned ridge model per environment and learns unconstrained source
+  and target mixing weights from cross-fitted target prediction risk.  The
+  paper's population-optimal weights require externally supplied random-effect
+  variances and genetic correlations, which are not assumed by this general
+  data interface.
+- `tradaboost_r2`: Pardoe & Stone's supervised TrAdaBoost.R2, implemented by
+  the `adapt` package with no-intercept scikit-learn linear regression as the
+  base learner.  It is an ensemble, so its artifact retains per-test-point
+  losses but deliberately does not persist one beta vector.
+
+All OLS fits use the Moore--Penrose pseudoinverse and therefore return the
+minimum-norm solution when the target problem is underdetermined.
+
+### Theoretical linear-Gaussian example
+
+Train the default theoretical methods and save separate loss artifacts:
+
+```bash
+python -m run_training \
+  --experiment theoretical \
+  --output-dir results/theoretical/losses \
+  --seed 42 \
+  --subset-seed 7
+```
+
+Fit one additional method without reading or rewriting saved baselines:
+
+```bash
+python -m run_training \
+  --experiment theoretical \
+  --output-dir results/theoretical/losses \
+  --methods hypothesis_transfer_rls \
+  --seed 42 \
+  --subset-seed 7
+```
+
+`tradaboost_r2` is intentionally opt-in because it performs 30 weighted OLS
+fits per target subset and is substantially slower:
+
+```bash
+python -m run_training \
+  --experiment theoretical \
+  --output-dir results/theoretical/losses \
+  --methods tradaboost_r2 \
+  --seed 42 \
+  --subset-seed 7
+```
+
+Compute scores and aggregate point summaries.  The progress bar covers
+task-level headroom bootstrapping:
+
+```bash
+python -m run_scoring \
+  --experiment theoretical \
+  --loss-dir results/theoretical/losses \
+  --score-file results/theoretical/scores.json \
+  --aggregate-file results/theoretical/aggregate_scores.json \
+  --bootstrap-replicates 500 \
+  --seed 42
+```
+
+Pass `--methods` to score or rescore only a subset.  Their rows replace only
+those methods in the saved score and aggregate artifacts; the bootstrap seed
+streams are method-independent, so matching target/budget/subset replicates
+remain identical whether methods are scored together or later.
+
+Render plots without retraining or rescoring:
+
+```bash
+python -m run_plots \
+  --experiment theoretical \
+  --loss-dir results/theoretical/losses \
+  --score-file results/theoretical/scores.json \
+  --aggregate-file results/theoretical/aggregate_scores.json \
+  --output-dir results/theoretical/plots
+```
+
+The aggregate-score bar chart includes every method recorded in the aggregate
+artifact; each method is evaluated on the same positive-headroom task cohort.
+
+Legacy combined artifacts remain supported.  Split one into the new layout
+without deleting the original with `python -m split_loss_artifact --input-file
+results/theoretical/losses.npz --output-dir results/theoretical/losses`.
+
+The synthetic generator uses a deterministic seed, creates fresh structural
+draws for every `beta_0` repetition, and evaluates every environment as the
+target.  Its test-loss oracle is the known noise variance rather than a fitted
+full-target reference.
 
 ## Anti-Causal Synthetic Experiment
 

@@ -1,0 +1,108 @@
+"""Stage 2 (general): compute score and optional aggregate-score artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+
+from experiment_runner import load_experiment
+from scoring import aggregate_task_first_scores, score_experiment_file
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=("theoretical", "csv"), required=True)
+    loss = parser.add_mutually_exclusive_group(required=True)
+    loss.add_argument("--loss-file", type=Path, help="One legacy combined loss artifact.")
+    loss.add_argument("--loss-dir", type=Path, help="Directory of immutable per-method loss artifacts.")
+    parser.add_argument("--score-file", type=Path, required=True)
+    parser.add_argument("--aggregate-file", type=Path)
+    parser.add_argument("--metadata-file", type=Path)
+    parser.add_argument("--sigma-squared", type=float)
+    parser.add_argument("--methods", nargs="+",
+                        help="Score only these methods; task-score rows replace prior rows for them.")
+    parser.add_argument("--bootstrap-replicates", type=int, default=500)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    loss_input = args.loss_file if args.loss_file is not None else args.loss_dir
+    sigma = args.sigma_squared
+    if sigma is None and args.metadata_file is not None:
+        sigma = json.loads(args.metadata_file.read_text()).get("sigma_squared")
+    if sigma is None and args.loss_dir is not None:
+        metadata_files = sorted(args.loss_dir.glob("*.metadata.json"))
+        if metadata_files:
+            sigma = json.loads(metadata_files[0].read_text()).get("sigma_squared")
+    if args.experiment == "theoretical" and sigma is None:
+        parser.error("Theoretical scoring requires --sigma-squared or --metadata-file")
+    required_methods = (
+        None if args.methods is None
+        else set(args.methods) | {"source_only_ols", "target_only_ols"}
+    )
+    artifact_count = (
+        len([path for path in args.loss_dir.glob("*.npz") if required_methods is None or path.stem in required_methods])
+        if args.loss_dir is not None else 1
+    )
+    loading_progress = _ProgressBar("Loading loss artifacts", artifact_count)
+    evaluations = load_experiment(
+        loss_input, method_names=required_methods, on_artifact_loaded=loading_progress.update
+    )
+    loading_progress.close()
+    oracle = {item.target_name: sigma for item in evaluations} if sigma is not None else None
+    available_methods = sorted({item.method_name for item in evaluations})
+    methods = available_methods if args.methods is None else args.methods
+    missing = set(methods) - set(available_methods)
+    if missing:
+        parser.error(f"Methods absent from loss artifacts: {sorted(missing)}")
+    target_count = len({item.target_name for item in evaluations})
+    task_progress = _ProgressBar(
+        "Task scoring", target_count * len(methods) * 2 * 3 * args.bootstrap_replicates
+    )
+    score_experiment_file(loss_input, methods=methods, oracle_mse_by_target=oracle,
+                          bootstrap_replicates=args.bootstrap_replicates, seed=args.seed,
+                          on_bootstrap=task_progress.update, output_file=args.score_file,
+                          append=True)
+    task_progress.close()
+    if args.aggregate_file is not None:
+        aggregate_task_first_scores(
+            args.score_file, methods=tuple(sorted(set(methods) | {"source_only_ols"})),
+            output_file=args.aggregate_file,
+        )
+    print(f"Saved task scores to {args.score_file}.")
+
+
+class _ProgressBar:
+    def __init__(self, label: str, total: int) -> None:
+        self.label, self.total, self.count = label, max(1, total), 0
+        self.start = self.last = time.monotonic()
+        self._render(True)
+
+    def update(self) -> None:
+        self.count += 1
+        self._render(False)
+
+    def close(self) -> None:
+        self._render(True)
+        sys.stdout.write("\n")
+
+    def _render(self, force: bool) -> None:
+        now = time.monotonic()
+        if not force and now - self.last < .2:
+            return
+        self.last = now
+        completed = min(self.count, self.total)
+        fraction = completed / self.total
+        elapsed = now - self.start
+        eta = elapsed / completed * (self.total - completed) if completed else None
+        width = 24; filled = int(width * fraction)
+        def clock(value: float | None) -> str:
+            if value is None: return "--:--"
+            seconds = round(value); return f"{seconds // 60:02d}:{seconds % 60:02d}"
+        sys.stdout.write(f"\r{self.label}: [{'#' * filled}{'.' * (width - filled)}] {completed}/{self.total} ETA {clock(eta)}")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

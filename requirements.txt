@@ -1,0 +1,7 @@
+# General adaptation-experiment dependencies.
+# TensorFlow is pinned below because adapt 0.4.5's newest TensorFlow dependency
+# requires NumPy 2, while this project uses the compatible NumPy 1.x stack.
+numpy==1.26.4
+scikit-learn==1.5.1
+adapt==0.4.5
+tensorflow==2.16.2

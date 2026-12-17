@@ -1,0 +1,97 @@
+"""Stage 1 (general): fit an experiment and save only loss/model artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from adaptation_loop import iter_tasks_from_directory
+from data_loading import load_test_environments
+from experiment_runner import run_experiment, save_experiment
+from theoretical_linear_gaussian.experiment import run_theoretical_experiment
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=("theoretical", "csv"), required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--output-file", type=Path,
+                        help="Legacy combined loss artifact.")
+    output.add_argument("--output-dir", type=Path,
+                        help="Directory for immutable, one-method-per-file loss artifacts.")
+    parser.add_argument(
+        "--methods", nargs="+",
+        default=["source_only_ols", "target_only_ols", "mixed_risk", "feature_augmentation"],
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--subset-seed", type=int, default=0)
+    parser.add_argument("--n-subsets", type=int, default=5)
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--target-column")
+    parser.add_argument("--split-file", type=Path)
+    parser.add_argument("--train-fraction", type=float, default=.8)
+    parser.add_argument("--num-beta0-draws", type=int, default=20)
+    parser.add_argument("--source-samples-per-environment", type=int, default=3456)
+    parser.add_argument("--target-train-samples", type=int, default=3456)
+    parser.add_argument("--test-samples-per-environment", type=int, default=4000)
+    parser.add_argument("--log10-sigma-squared", type=float, default=.4)
+    parser.add_argument("--log10-tau-squared", type=float, default=-.12493873660829995)
+    args = parser.parse_args()
+    destinations = (
+        [args.output_file]
+        if args.output_file is not None
+        else [args.output_dir / f"{method}.npz" for method in args.methods]
+    )
+    method_groups = (
+        [tuple(args.methods)]
+        if args.output_file is not None
+        else [(method,) for method in args.methods]
+    )
+    metadata: dict
+    if args.experiment == "theoretical":
+        for destination, methods in zip(destinations, method_groups, strict=True):
+            result = run_theoretical_experiment(
+                output_file=destination, methods=methods, seed=args.seed,
+                subset_seed=args.subset_seed, n_subsets=args.n_subsets,
+                num_beta0_draws=args.num_beta0_draws,
+                source_samples_per_environment=args.source_samples_per_environment,
+                target_train_samples=args.target_train_samples,
+                test_samples_per_environment=args.test_samples_per_environment,
+                log10_sigma_squared=args.log10_sigma_squared,
+                log10_tau_squared=args.log10_tau_squared, evaluate=False, plots=False,
+            )
+            metadata = {"experiment": "theoretical", "sigma_squared": result.data.sigma_squared,
+                        "tau_squared": result.data.tau_squared, "seed": args.seed,
+                        "subset_seed": args.subset_seed}
+            _write_metadata(destination, metadata)
+            print(f"Saved loss artifact to {destination}.")
+    else:
+        if args.data_dir is None or args.target_column is None:
+            parser.error("--experiment csv requires --data-dir and --target-column")
+        test = load_test_environments(
+            args.data_dir, args.target_column, split_file=args.split_file,
+            seed=args.seed, train_fraction=args.train_fraction,
+        )
+        metadata = {"experiment": "csv", "seed": args.seed, "subset_seed": args.subset_seed}
+        for destination, methods in zip(destinations, method_groups, strict=True):
+            tasks = iter_tasks_from_directory(
+                args.data_dir, args.target_column, n_subsets=args.n_subsets,
+                seed=args.subset_seed, split_seed=args.seed, split_file=args.split_file,
+                train_fraction=args.train_fraction,
+            )
+            evaluations = run_experiment(tasks, test, methods)
+            save_experiment(destination, evaluations, loss="mse", optimizer="pseudoinverse")
+            _write_metadata(destination, metadata)
+            print(f"Saved loss artifact to {destination}.")
+
+
+def _write_metadata(loss_file: Path, metadata: dict) -> None:
+    loss_file.parent.mkdir(parents=True, exist_ok=True)
+    loss_file.with_suffix(".metadata.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
+
+
+if __name__ == "__main__":
+    main()

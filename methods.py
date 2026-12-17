@@ -1,0 +1,828 @@
+"""Initial regression methods for the adaptation experiment loop.
+
+Methods consume an :class:`adaptation_loop.AdaptationTask` and return a model.
+The registry lets a future launcher select a list of method names without
+changing the loop itself.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from typing import Callable, Mapping, Protocol
+
+import numpy as np
+
+from adaptation_loop import AdaptationTask
+
+
+LossName = str
+OptimizerName = str
+
+
+@dataclass(frozen=True)
+class LinearModel:
+    """A linear model with no intercept: ``prediction = x @ coefficients``."""
+
+    coefficients: np.ndarray
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)
+        if x.ndim != 2 or x.shape[1] != self.coefficients.shape[0]:
+            raise ValueError("x must be a two-dimensional matrix with the fitted feature dimension")
+        return x @ self.coefficients
+
+
+
+class PredictiveModel(Protocol):
+    """Minimal common interface for models evaluated by the experiment loop."""
+
+    def predict(self, x: np.ndarray) -> np.ndarray: ...
+
+
+Algorithm = Callable[..., PredictiveModel]
+
+# These methods depend only on the sources selected by the held-out target,
+# never on a target subset.  The experiment runner caches one fit per target.
+SOURCE_ONLY_METHOD_NAMES = frozenset(("source_only_ols", "groupdro"))
+
+
+@dataclass(frozen=True)
+class TrAdaBoostR2Model:
+    """Prediction-only wrapper around ``adapt``'s TrAdaBoost.R2 ensemble.
+
+    The canonical weighted-median ensemble is not representable by one linear
+    coefficient vector.  It is deliberately not serialized; reproducible
+    experiment artifacts retain its test losses and the run configuration.
+    """
+
+    estimator: object
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)
+        predictions = np.asarray(self.estimator.predict(x), dtype=np.float64)
+        return predictions.reshape(-1)
+
+
+def source_only_ols(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Fit OLS on every source environment's complete training data."""
+    x_source = np.concatenate([environment.x for environment in task.source_environments.values()])
+    y_source = np.concatenate([environment.y for environment in task.source_environments.values()])
+    return fit_linear_regression(x_source, y_source, loss=loss, optimizer=optimizer)
+
+
+def groupdro(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Source-only GroupDRO linear regression over source environments.
+
+    Each source environment is a predefined group.  We minimize its worst
+    empirical MSE plus an L2 penalty, and choose that penalty using held-out
+    source rows and the same worst-group criterion.  Target rows and labels
+    are never accessed, making the method invariant across target budgets and
+    subsets for a fixed held-out target environment.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    try:
+        from scipy.optimize import minimize
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("groupdro requires scipy") from error
+    groups = [(environment.x, environment.y) for environment in task.source_environments.values()]
+    if not groups:
+        raise ValueError("groupdro requires at least one source environment")
+    dimension = groups[0][0].shape[1]
+    if any(x.shape[1] != dimension for x, _ in groups):
+        raise ValueError("All source environments must share a feature dimension")
+    train_groups, validation_groups = _groupdro_source_split(groups, task.target_name)
+    lambda_grid = _groupdro_lambda_grid(train_groups)
+    best_lambda, best_validation_loss = lambda_grid[0], np.inf
+    for regularization in lambda_grid:
+        coefficients = _fit_groupdro(train_groups, regularization, minimize)
+        validation_loss = max(_mean_square_error(x @ coefficients, y) for x, y in validation_groups)
+        if validation_loss < best_validation_loss:
+            best_lambda, best_validation_loss = regularization, validation_loss
+    return LinearModel(coefficients=_fit_groupdro(groups, best_lambda, minimize))
+
+
+def _groupdro_source_split(groups: list[tuple[np.ndarray, np.ndarray]], target_name: str
+                           ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray]]]:
+    """Split every source group deterministically for source-only tuning."""
+    train, validation = [], []
+    for index, (x, y) in enumerate(groups):
+        if x.shape[0] < 2:
+            raise ValueError("groupdro needs at least two rows in every source environment")
+        seed = int.from_bytes(hashlib.sha256(f"groupdro:{target_name}:{index}".encode()).digest()[:8], "big")
+        permutation = np.random.default_rng(seed).permutation(x.shape[0])
+        validation_count = max(1, x.shape[0] // 5)
+        validation_rows, train_rows = permutation[:validation_count], permutation[validation_count:]
+        train.append((x[train_rows], y[train_rows]))
+        validation.append((x[validation_rows], y[validation_rows]))
+    return train, validation
+
+
+def _groupdro_lambda_grid(groups: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    x = np.concatenate([item[0] for item in groups])
+    y = np.concatenate([item[1] for item in groups])
+    feature_scale = float(np.trace(x.T @ x) / (x.shape[0] * x.shape[1]))
+    outcome_scale = float(np.mean(y**2))
+    scale = outcome_scale / feature_scale if feature_scale > 0 and outcome_scale > 0 else 1.0
+    return scale * np.logspace(-6, 1, 8)
+
+
+def _fit_groupdro(groups: list[tuple[np.ndarray, np.ndarray]], regularization: float, minimize) -> np.ndarray:
+    """Solve min_beta max_group MSE_g(beta) + regularization*||beta||²."""
+    dimension = groups[0][0].shape[1]
+    pooled_x = np.concatenate([item[0] for item in groups])
+    pooled_y = np.concatenate([item[1] for item in groups])
+    initial_beta = np.linalg.pinv(pooled_x) @ pooled_y
+    # Start strictly inside the epigraph.  Starting exactly on every active
+    # constraint makes SLSQP occasionally report a line-search failure even
+    # though the underlying convex program is perfectly well posed.
+    initial_t = max(_mean_square_error(x @ initial_beta, y) for x, y in groups)
+    initial_t += 1e-6 * max(1.0, initial_t)
+    def objective(parameters):
+        beta, upper_loss = parameters[:dimension], parameters[-1]
+        return float(upper_loss + regularization * (beta @ beta))
+    def jacobian(parameters):
+        beta = parameters[:dimension]
+        return np.concatenate((2.0 * regularization * beta, np.array([1.0])))
+    constraints = []
+    for x, y in groups:
+        def constraint(parameters, x=x, y=y):
+            return parameters[-1] - _mean_square_error(x @ parameters[:dimension], y)
+        def constraint_jacobian(parameters, x=x, y=y):
+            beta = parameters[:dimension]
+            gradient = -2.0 * x.T @ (x @ beta - y) / x.shape[0]
+            return np.concatenate((gradient, np.array([1.0])))
+        constraints.append({"type": "ineq", "fun": constraint, "jac": constraint_jacobian})
+    result = minimize(
+        objective, np.concatenate((initial_beta, np.array([initial_t]))), jac=jacobian,
+        bounds=[(None, None)] * dimension + [(0.0, None)], constraints=constraints,
+        method="SLSQP", options={"ftol": 1e-8, "maxiter": 2000},
+    )
+    beta = np.asarray(result.x[:dimension], dtype=np.float64)
+    maximum_loss = max(_mean_square_error(x @ beta, y) for x, y in groups)
+    # Status 8 ("positive directional derivative") is a known SLSQP
+    # termination message at a feasible optimum.  The returned point remains
+    # a valid GroupDRO solution when it satisfies the epigraph constraints to
+    # numerical tolerance, so do not discard a good convex-program solution.
+    feasible = (
+        np.all(np.isfinite(beta))
+        and np.isfinite(result.x[-1])
+        and result.x[-1] + 1e-7 * max(1.0, maximum_loss) >= maximum_loss
+    )
+    if not result.success and not feasible:
+        # A second interior start avoids a rare SLSQP line-search stall from
+        # the pooled-OLS initialization without changing the convex program.
+        zero_t = max(_mean_square_error(np.zeros_like(y), y) for _, y in groups)
+        retry_initial = np.concatenate(
+            (np.zeros(dimension), np.array([zero_t + 1e-6 * max(1.0, zero_t)]))
+        )
+        retry = minimize(
+            objective, retry_initial,
+            jac=jacobian, bounds=[(None, None)] * dimension + [(0.0, None)],
+            constraints=constraints, method="SLSQP", options={"ftol": 1e-8, "maxiter": 2000},
+        )
+        result = retry
+        beta = np.asarray(result.x[:dimension], dtype=np.float64)
+        maximum_loss = max(_mean_square_error(x @ beta, y) for x, y in groups)
+        feasible = (
+            np.all(np.isfinite(beta))
+            and np.isfinite(result.x[-1])
+            and result.x[-1] + 1e-7 * max(1.0, maximum_loss) >= maximum_loss
+        )
+    if not result.success and not feasible:
+        raise RuntimeError(f"GroupDRO optimization failed: {result.message}")
+    return beta
+
+
+def target_only_ols(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Fit OLS only on the target subset assigned to this task."""
+    return fit_linear_regression(task.target_x, task.target_y, loss=loss, optimizer=optimizer)
+
+
+def feature_augmentation(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Fit Daumé III's supervised multi-domain feature-augmentation model.
+
+    The augmented design has one shared block, one block for each source
+    environment, and one target-specific block.  A row from environment ``e``
+    activates the shared block and its own environment block.  Target rows
+    activate the shared and target blocks.  OLS is fitted in this expanded
+    space, but the returned model is compressed to the target-space predictor
+    ``w_shared + w_target`` so it can be evaluated and saved like every other
+    linear model.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(
+            f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
+        )
+
+    source_names = tuple(sorted(task.source_environments))
+    if not source_names:
+        raise ValueError("feature_augmentation requires at least one source environment")
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    dimension = target_x.shape[1]
+    # Block 0 is shared.  The final block is target-specific; blocks 1..K
+    # correspond to the K individually retained source environments.
+    target_block = len(source_names) + 1
+    total_dimension = (target_block + 1) * dimension
+
+    augmented_x: list[np.ndarray] = []
+    augmented_y: list[np.ndarray] = []
+    for source_block, source_name in enumerate(source_names, start=1):
+        environment = task.source_environments[source_name]
+        source_x, source_y = _validate_regression_data(environment.x, environment.y)
+        if source_x.shape[1] != dimension:
+            raise ValueError("All source and target environments must share a feature dimension")
+        design = np.zeros((source_x.shape[0], total_dimension), dtype=np.float64)
+        design[:, :dimension] = source_x
+        design[:, source_block * dimension:(source_block + 1) * dimension] = source_x
+        augmented_x.append(design)
+        augmented_y.append(source_y)
+
+    target_design = np.zeros((target_x.shape[0], total_dimension), dtype=np.float64)
+    target_design[:, :dimension] = target_x
+    target_design[:, target_block * dimension:(target_block + 1) * dimension] = target_x
+    augmented_x.append(target_design)
+    augmented_y.append(target_y)
+
+    augmented_coefficients = np.linalg.pinv(np.concatenate(augmented_x)) @ np.concatenate(augmented_y)
+    target_coefficients = (
+        augmented_coefficients[:dimension]
+        + augmented_coefficients[target_block * dimension:(target_block + 1) * dimension]
+    )
+    return LinearModel(coefficients=target_coefficients)
+
+
+def hypothesis_transfer_rls(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Hypothesis transfer by biased regularized least squares.
+
+    This implements the linear, untruncated form of Algorithm 1 in
+    Kuzborskij and Orabona (2013).  Each source environment first supplies an
+    OLS hypothesis; their mean is the source hypothesis ``w0``.  On the
+    selected target subset we fit a correction around ``w0`` and select its
+    ridge parameter by closed-form leave-one-out target MSE.  Thus neither
+    target test data nor source labels beyond the initial source hypotheses
+    are used in the adaptation stage.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(
+            f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
+        )
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_models = [
+        fit_linear_regression(environment.x, environment.y, loss=loss, optimizer=optimizer)
+        for environment in task.source_environments.values()
+    ]
+    if not source_models:
+        raise ValueError("hypothesis_transfer_rls requires at least one source environment")
+    source_coefficients = np.stack([model.coefficients for model in source_models])
+    if source_coefficients.shape[1] != target_x.shape[1]:
+        raise ValueError("All source and target environments must share a feature dimension")
+    source_prior = np.mean(source_coefficients, axis=0)
+    correction = _loo_ridge_correction(target_x, target_y - target_x @ source_prior)
+    return LinearModel(coefficients=source_prior + correction)
+
+
+def gart(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Low-dimensional plug-in GART (Guided Adversarial Robust Transfer).
+
+    Each source supplies an OLS coefficient vector; a deterministic two-fold
+    target split constructs the target-guided mixture constraint and the
+    cross-fitted weighted initial estimator. The paper uses Lasso site
+    estimators for high-dimensional data; this OLS-only framework uses their
+    minimum-norm OLS counterparts instead.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    try:
+        from scipy.optimize import minimize
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("gart requires scipy") from error
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_names = tuple(sorted(task.source_environments))
+    if not source_names:
+        raise ValueError("gart requires at least one source environment")
+    source_betas = np.stack([
+        fit_linear_regression(task.source_environments[name].x, task.source_environments[name].y,
+                              loss=loss, optimizer=optimizer).coefficients
+        for name in source_names
+    ], axis=1)
+    if source_betas.shape[0] != target_x.shape[1]:
+        raise ValueError("All source and target environments must share a feature dimension")
+    first, second = _gart_target_split(task)
+    x_first, y_first = target_x[first], target_y[first]
+    x_second, y_second = target_x[second], target_y[second]
+    beta_first = fit_linear_regression(x_first, y_first, loss=loss, optimizer=optimizer).coefficients
+    source_mix = source_betas @ _simplex_least_squares(x_first @ source_betas, y_first, minimize)
+    sigma_squared = min(_mean_square_error(x_second @ beta_first, y_second),
+                        _mean_square_error(x_second @ source_mix, y_second))
+    beta_init = _gart_weighted_initial(target_x, target_y, first, second, source_betas,
+                                       loss, optimizer, minimize)
+    candidates = np.column_stack((beta_first, source_betas))
+    predictions = target_x @ candidates
+    # Paper default: tau=sigma_Q^2/n.  At finite samples the plug-in set may
+    # be empty, so enlarge only to the best feasible mixture loss.
+    threshold = sigma_squared * (1.0 + 1.0 / target_x.shape[0])
+    threshold = max(threshold, _simplex_least_squares(predictions, target_y, minimize, return_loss=True))
+    covariance = target_x.T @ target_x / target_x.shape[0]
+    centered = candidates - beta_init[:, None]
+    gamma = _gart_weights(predictions, target_y, centered.T @ covariance @ centered,
+                          threshold, minimize)
+    return LinearModel(coefficients=candidates @ gamma)
+
+
+def translasso(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Adaptive multi-source Trans-Lasso with Q-aggregation.
+
+    This is a Python port of Li, Cai, and Li (2022)'s released implementation.
+    It reserves a deterministic third of the selected target rows for
+    aggregation; ranks sources by screened marginal contrasts on the remaining
+    target rows; creates nested source-set candidates; and applies the paper's
+    two-stage Lasso bias correction before iterative Q-aggregation.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    try:
+        from sklearn.linear_model import Lasso, LassoCV
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("translasso requires scikit-learn") from error
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_names = tuple(sorted(task.source_environments))
+    if not source_names:
+        raise ValueError("translasso requires at least one source environment")
+    source_data = [(task.source_environments[name].x, task.source_environments[name].y)
+                   for name in source_names]
+    if any(x.shape[1] != target_x.shape[1] for x, _ in source_data):
+        raise ValueError("All source and target environments must share a feature dimension")
+    train_rows, aggregation_rows = _translasso_target_split(task)
+    x_target, y_target = target_x[train_rows], target_y[train_rows]
+    x_aggregate, y_aggregate = target_x[aggregation_rows], target_y[aggregation_rows]
+    lambda_constant = _translasso_lambda_constant(x_target, y_target, LassoCV)
+    source_ranking = _translasso_rank_sources(x_target, y_target, source_data)
+    candidates = [_translasso_oracle(x_target, y_target, [], source_data, lambda_constant, Lasso)]
+    for size in range(1, len(source_ranking) + 1):
+        selected = source_ranking[:size]
+        candidates.append(
+            _translasso_oracle(x_target, y_target, selected, source_data, lambda_constant, Lasso)
+        )
+    unique_candidates: list[np.ndarray] = []
+    for candidate in candidates:
+        if not any(np.allclose(candidate, existing, rtol=0.0, atol=1e-12) for existing in unique_candidates):
+            unique_candidates.append(candidate)
+    return LinearModel(coefficients=_translasso_q_aggregate(
+        np.column_stack(unique_candidates), x_aggregate, y_aggregate
+    ))
+
+
+def random_ridge(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Multi-source random-coefficient ridge transfer by empirical prediction risk.
+
+    Each environment supplies a separately tuned ridge estimate.  The paper's
+    population-optimal weights require externally estimated random-effect
+    variances and cross-trait correlations; those are unavailable in our
+    general interface.  We therefore use its empirical prediction-risk
+    alternative: source predictions and cross-fitted target-ridge predictions
+    are linearly combined to minimize target prediction MSE, then the target
+    ridge is refitted on all selected target rows before combining coefficients.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    try:
+        from sklearn.linear_model import Ridge, RidgeCV
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("random_ridge requires scikit-learn") from error
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_names = tuple(sorted(task.source_environments))
+    if not source_names:
+        raise ValueError("random_ridge requires at least one source environment")
+    source_betas: list[np.ndarray] = []
+    for name in source_names:
+        environment = task.source_environments[name]
+        x_source, y_source = _validate_regression_data(environment.x, environment.y)
+        if x_source.shape[1] != target_x.shape[1]:
+            raise ValueError("All source and target environments must share a feature dimension")
+        alpha = _ridge_alpha(x_source, y_source, RidgeCV)
+        source_betas.append(Ridge(alpha=alpha, fit_intercept=False).fit(x_source, y_source).coef_)
+    target_alpha = _ridge_alpha(target_x, target_y, RidgeCV)
+    target_out_of_fold = _ridge_out_of_fold_predictions(target_x, target_y, target_alpha, Ridge, task)
+    prediction_columns = [target_out_of_fold]
+    prediction_columns.extend(target_x @ beta for beta in source_betas)
+    weights = np.linalg.pinv(np.column_stack(prediction_columns)) @ target_y
+    target_beta = Ridge(alpha=target_alpha, fit_intercept=False).fit(target_x, target_y).coef_
+    return LinearModel(coefficients=np.column_stack((target_beta, *source_betas)) @ weights)
+
+
+def _ridge_alpha(x: np.ndarray, y: np.ndarray, RidgeCV) -> float:
+    """Tune a scale-aware ridge penalty by deterministic generalized CV."""
+    scale = float(np.trace(x.T @ x) / x.shape[1])
+    scale = scale if np.isfinite(scale) and scale > 0 else 1.0
+    alphas = scale * np.logspace(-7, 5, 31)
+    return float(RidgeCV(alphas=alphas, fit_intercept=False, gcv_mode="svd").fit(x, y).alpha_)
+
+
+def _ridge_out_of_fold_predictions(x: np.ndarray, y: np.ndarray, alpha: float, Ridge,
+                                   task: AdaptationTask) -> np.ndarray:
+    """Target-only cross-fitted ridge predictions for empirical weight fitting."""
+    count = x.shape[0]
+    folds = min(5, count)
+    entropy = f"random_ridge:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    permutation = np.random.default_rng(seed).permutation(count)
+    result = np.empty(count, dtype=np.float64)
+    for validation in np.array_split(permutation, folds):
+        train_mask = np.ones(count, dtype=bool)
+        train_mask[validation] = False
+        model = Ridge(alpha=alpha, fit_intercept=False).fit(x[train_mask], y[train_mask])
+        result[validation] = model.predict(x[validation])
+    return result
+
+
+def _translasso_target_split(task: AdaptationTask) -> tuple[np.ndarray, np.ndarray]:
+    """Reserve one deterministic third of target rows for independent aggregation."""
+    count = task.target_x.shape[0]
+    if count < 3:
+        raise ValueError("translasso requires at least three selected target samples")
+    entropy = f"translasso:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    permutation = np.random.default_rng(seed).permutation(count)
+    held_out = max(1, count // 3)
+    return permutation[held_out:], permutation[:held_out]
+
+
+def _translasso_lambda_constant(x: np.ndarray, y: np.ndarray, LassoCV) -> float:
+    """Select the common paper-scale Lasso constant on target training rows."""
+    count, dimension = x.shape
+    base = np.sqrt(2.0 * np.log(max(dimension, 2)) / count)
+    if count < 2:
+        return 1.0
+    alphas = np.linspace(1.0, 0.1, 20) * base
+    fit = LassoCV(alphas=alphas, cv=min(5, count), fit_intercept=False,
+                  random_state=0, max_iter=20_000).fit(x, y)
+    return float(fit.alpha_ / base)
+
+
+def _translasso_rank_sources(x_target: np.ndarray, y_target: np.ndarray,
+                              source_data: list[tuple[np.ndarray, np.ndarray]]) -> tuple[int, ...]:
+    """Rank sites using the screened marginal-contrast index of Algorithm 3."""
+    target_marginal = x_target.T @ y_target / x_target.shape[0]
+    screen_size = min(x_target.shape[1], max(1, round(x_target.shape[0] / 3)))
+    scores = []
+    for x_source, y_source in source_data:
+        contrast = x_source.T @ y_source / x_source.shape[0] - target_marginal
+        scores.append(float(np.sum(np.sort(np.abs(contrast))[::-1][:screen_size] ** 2)))
+    return tuple(np.argsort(scores).tolist())
+
+
+def _translasso_oracle(x_target: np.ndarray, y_target: np.ndarray, selected_sources: list[int],
+                       source_data: list[tuple[np.ndarray, np.ndarray],], lambda_constant: float,
+                       Lasso) -> np.ndarray:
+    """Two-stage Oracle Trans-Lasso estimator for one candidate source set."""
+    dimension = x_target.shape[1]
+    target_alpha = lambda_constant * np.sqrt(2.0 * np.log(max(dimension, 2)) / x_target.shape[0])
+    if not selected_sources:
+        return Lasso(alpha=target_alpha, fit_intercept=False, max_iter=20_000).fit(x_target, y_target).coef_
+    source_x = np.concatenate([source_data[index][0] for index in selected_sources])
+    source_y = np.concatenate([source_data[index][1] for index in selected_sources])
+    source_alpha = lambda_constant * np.sqrt(2.0 * np.log(max(dimension, 2)) / source_x.shape[0])
+    initial = Lasso(alpha=source_alpha, fit_intercept=False, max_iter=20_000).fit(source_x, source_y).coef_
+    correction = Lasso(alpha=target_alpha, fit_intercept=False, max_iter=20_000).fit(
+        x_target, y_target - x_target @ initial
+    ).coef_
+    return initial + correction
+
+
+def _translasso_q_aggregate(candidates: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Iterative Q-aggregation from the authors' released reference code."""
+    prediction = x @ candidates
+    squared_errors = np.sum((y[:, None] - prediction) ** 2, axis=0)
+    weights = _softmax(-squared_errors / 2.0)
+    beta = candidates @ weights
+    for _ in range(10):
+        distances = np.sum((x @ beta[:, None] - prediction) ** 2, axis=0)
+        updated = _softmax(-squared_errors / 2.0 + distances / 8.0)
+        beta = candidates @ updated / 4.0 + 3.0 * beta / 4.0
+        if np.sum(np.abs(updated - weights)) < 1e-3:
+            break
+        weights = updated
+    return beta
+
+
+def _softmax(values: np.ndarray) -> np.ndarray:
+    shifted = values - np.max(values)
+    weights = np.exp(shifted)
+    return weights / np.sum(weights)
+
+
+def _gart_target_split(task: AdaptationTask) -> tuple[np.ndarray, np.ndarray]:
+    """Create a deterministic approximately equal two-fold target split."""
+    count = task.target_x.shape[0]
+    if count < 2:
+        raise ValueError("gart requires at least two selected target samples")
+    entropy = f"gart:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    permutation = np.random.default_rng(seed).permutation(count)
+    midpoint = count // 2
+    return permutation[:midpoint], permutation[midpoint:]
+
+
+def _mean_square_error(prediction: np.ndarray, outcome: np.ndarray) -> float:
+    return float(np.mean((prediction - outcome) ** 2))
+
+
+def _simplex_least_squares(predictions: np.ndarray, outcome: np.ndarray, minimize, *,
+                           return_loss: bool = False) -> np.ndarray | float:
+    """Fit a convex combination of prediction columns by SLSQP."""
+    count, components = predictions.shape
+    def objective(weights):
+        residual = predictions @ weights - outcome
+        return float(residual @ residual / count)
+    def jacobian(weights):
+        return 2.0 * predictions.T @ (predictions @ weights - outcome) / count
+    result = minimize(
+        objective, np.full(components, 1.0 / components), jac=jacobian,
+        bounds=[(0.0, 1.0)] * components,
+        constraints={"type": "eq", "fun": lambda weights: np.sum(weights) - 1.0,
+                     "jac": lambda weights: np.ones_like(weights)},
+        method="SLSQP", options={"ftol": 1e-10, "maxiter": 500},
+    )
+    if not result.success:
+        raise RuntimeError(f"GART source-mixture optimization failed: {result.message}")
+    return float(result.fun) if return_loss else np.asarray(result.x, dtype=np.float64)
+
+
+def _gart_weighted_initial(x: np.ndarray, y: np.ndarray, first: np.ndarray, second: np.ndarray,
+                           source_betas: np.ndarray, loss: LossName, optimizer: OptimizerName,
+                           minimize) -> np.ndarray:
+    """Paper Eq. 18--19: a two-fold cross-fitted weighted initial model."""
+    initials: list[np.ndarray] = []
+    for train, validation in ((first, second), (second, first)):
+        beta_target = fit_linear_regression(x[train], y[train], loss=loss, optimizer=optimizer).coefficients
+        candidates = np.column_stack((beta_target, source_betas))
+        prediction = x[validation] @ candidates
+        count, components = prediction.shape
+        def objective(weights):
+            residual = prediction @ weights - y[validation]
+            return float(residual @ residual / count)
+        def jacobian(weights):
+            return 2.0 * prediction.T @ (prediction @ weights - y[validation]) / count
+        result = minimize(objective, np.zeros(components), jac=jacobian,
+                          bounds=[(0.0, 1.0)] + [(-1.0, 1.0)] * (components - 1),
+                          method="L-BFGS-B", options={"ftol": 1e-12, "maxiter": 500})
+        if not result.success:
+            raise RuntimeError(f"GART initial-model optimization failed: {result.message}")
+        initials.append(candidates @ result.x)
+    return np.mean(initials, axis=0)
+
+
+def _gart_weights(predictions: np.ndarray, outcome: np.ndarray, objective_matrix: np.ndarray,
+                  threshold: float, minimize) -> np.ndarray:
+    """Solve the target-guided GART simplex quadratic program (paper Eq. 29)."""
+    count, components = predictions.shape
+    # Round-off can otherwise leave the least-squares starting point exactly
+    # on, or microscopically outside, the estimated-loss constraint.  That is
+    # enough for SLSQP to incorrectly diagnose incompatible inequalities.
+    objective_matrix = (objective_matrix + objective_matrix.T) / 2.0
+    def objective(weights):
+        return float(weights @ objective_matrix @ weights)
+    def jacobian(weights):
+        return 2.0 * objective_matrix @ weights
+    def loss_constraint(weights):
+        return threshold - _mean_square_error(predictions @ weights, outcome)
+    def loss_constraint_jacobian(weights):
+        return -2.0 * predictions.T @ (predictions @ weights - outcome) / count
+    initial = _simplex_least_squares(predictions, outcome, minimize)
+    initial_loss = _mean_square_error(predictions @ initial, outcome)
+    threshold = max(threshold, initial_loss) + 1e-8 * max(1.0, abs(threshold), initial_loss)
+    result = minimize(
+        objective, initial, jac=jacobian, bounds=[(0.0, 1.0)] * components,
+        constraints=(
+            {"type": "eq", "fun": lambda weights: np.sum(weights) - 1.0,
+             "jac": lambda weights: np.ones_like(weights)},
+            {"type": "ineq", "fun": loss_constraint, "jac": loss_constraint_jacobian},
+        ), method="SLSQP", options={"ftol": 1e-8, "maxiter": 2000},
+    )
+    weights = np.asarray(result.x, dtype=np.float64)
+    feasible = (
+        np.all(np.isfinite(weights))
+        and np.min(weights) >= -1e-7
+        and abs(np.sum(weights) - 1.0) <= 1e-7
+        and _mean_square_error(predictions @ weights, outcome) <= threshold + 1e-7 * max(1.0, threshold)
+    )
+    # As for GroupDRO, SLSQP can report a line-search/compatibility status at
+    # an otherwise feasible solution of this convex quadratic program.
+    if not result.success and not feasible:
+        raise RuntimeError(f"GART constrained optimization failed: {result.message}")
+    return weights
+
+
+def _loo_ridge_correction(x: np.ndarray, residual_target: np.ndarray) -> np.ndarray:
+    """Choose the RLS correction strength by exact leave-one-out MSE.
+
+    For the objective ``mean((x @ u - residual_target)**2) + lambda*||u||²``,
+    every positive lambda admits closed-form fitted and leave-one-out residuals.
+    The grid is dimensionless relative to the average feature variance, making
+    it applicable to both the standardized synthetic data and real datasets.
+    """
+    sample_count, dimension = x.shape
+    scale = float(np.trace(x.T @ x) / (sample_count * dimension))
+    scale = scale if np.isfinite(scale) and scale > 0 else 1.0
+    lambdas = scale * np.logspace(-8, 5, num=41)
+    gram = x.T @ x
+    identity = np.eye(dimension)
+    best_loss = np.inf
+    best_correction: np.ndarray | None = None
+    for regularization in lambdas:
+        # The paper's objective has m * lambda on the normal-equation diagonal.
+        inverse = np.linalg.solve(gram + sample_count * regularization * identity, identity)
+        correction = inverse @ x.T @ residual_target
+        fitted_residual = residual_target - x @ correction
+        leverage = np.sum((x @ inverse) * x, axis=1)
+        denominator = 1.0 - leverage
+        if np.any(np.abs(denominator) < 1e-12):
+            continue
+        loo_loss = float(np.mean((fitted_residual / denominator) ** 2))
+        if np.isfinite(loo_loss) and loo_loss < best_loss:
+            best_loss = loo_loss
+            best_correction = correction
+    if best_correction is None:
+        raise RuntimeError("Could not compute a finite leave-one-out RLS correction")
+    return best_correction
+
+
+def tradaboost_r2(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> TrAdaBoostR2Model:
+    """Fit Pardoe--Stone TrAdaBoost.R2 with pooled labelled source rows.
+
+    ``adapt`` implements the canonical final-half weighted-median ensemble.
+    The selected target labels are intentionally supplied to the estimator:
+    this is a supervised adaptation method.  Individual source rows are
+    reweighted by the external implementation, so separate source blocks are
+    not required.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(
+            f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
+        )
+    try:
+        from adapt.instance_based import TrAdaBoostR2
+        from sklearn.linear_model import LinearRegression
+    except ImportError as error:  # pragma: no cover - depends on optional install
+        raise ImportError(
+            "tradaboost_r2 requires the optional 'adapt' and scikit-learn dependencies; "
+            "install the project requirements first"
+        ) from error
+
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_x = np.concatenate([task.source_environments[name].x for name in sorted(task.source_environments)])
+    source_y = np.concatenate([task.source_environments[name].y for name in sorted(task.source_environments)])
+    source_x, source_y = _validate_regression_data(source_x, source_y)
+    if source_x.shape[1] != target_x.shape[1]:
+        raise ValueError("All source and target environments must share a feature dimension")
+
+    estimator = TrAdaBoostR2(
+        estimator=LinearRegression(fit_intercept=False),
+        Xt=target_x,
+        yt=target_y,
+        n_estimators=30,
+        random_state=0,
+        verbose=0,
+    )
+    estimator.fit(source_x, source_y)
+    return TrAdaBoostR2Model(estimator=estimator)
+
+
+def mixed_risk(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Reserved general mixed-risk method.
+
+    Real-data experiments require a target-data-only tuning rule (for example,
+    cross-validation) for the mixing weight.  The theoretical experiment
+    supplies its own population-tuned override under this same method name.
+    """
+    del task, loss, optimizer
+    raise NotImplementedError(
+        "mixed_risk requires a data-driven mixing-weight selector; "
+        "only the theoretical synthetic experiment currently implements it"
+    )
+
+
+ALGORITHMS: Mapping[str, Algorithm] = {
+    "source_only_ols": source_only_ols,
+    "groupdro": groupdro,
+    "target_only_ols": target_only_ols,
+    "feature_augmentation": feature_augmentation,
+    "hypothesis_transfer_rls": hypothesis_transfer_rls,
+    "gart": gart,
+    "translasso": translasso,
+    "random_ridge": random_ridge,
+    "tradaboost_r2": tradaboost_r2,
+    "mixed_risk": mixed_risk,
+}
+
+
+def get_algorithms(names: list[str] | tuple[str, ...]) -> list[Algorithm]:
+    """Resolve launcher-supplied algorithm names, rejecting unknown names."""
+    unknown = [name for name in names if name not in ALGORITHMS]
+    if unknown:
+        raise ValueError(f"Unknown algorithms: {', '.join(unknown)}")
+    if len(set(names)) != len(names):
+        raise ValueError("Algorithm names must be distinct")
+    return [ALGORITHMS[name] for name in names]
+
+
+def fit_linear_regression(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Fit no-intercept OLS with the Moore--Penrose pseudoinverse.
+
+    The SVD-based computation ``pinv(X) @ y`` returns the unique
+    minimum-Euclidean-norm least-squares solution, including when there are
+    fewer target rows than features or columns are numerically dependent.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(
+            f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
+        )
+    x, y = _validate_regression_data(x, y)
+    coefficients = np.linalg.pinv(x) @ y
+    return LinearModel(coefficients=coefficients)
+
+
+def _validate_regression_data(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] == 0:
+        raise ValueError("x must be a nonempty two-dimensional matrix")
+    if y.ndim != 1 or y.shape[0] != x.shape[0]:
+        raise ValueError("y must be one-dimensional and have one entry per row of x")
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("x and y must contain only finite values")
+    return x, y
