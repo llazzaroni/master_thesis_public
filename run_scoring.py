@@ -28,11 +28,15 @@ def main() -> None:
                         help="Score only these methods; task-score rows replace prior rows for them.")
     parser.add_argument("--bootstrap-replicates", type=int, default=500)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--combine-only", action="store_true",
+                        help="Merge existing per-response Causal Chamber score files without bootstrapping.")
     args = parser.parse_args()
     if args.response is not None and args.experiment != "causal_chamber":
         parser.error("--response is only valid for --experiment causal_chamber")
     if args.response is not None and "all" in args.response and len(args.response) != 1:
         parser.error("--response all cannot be combined with individual responses")
+    if args.combine_only and not (args.experiment == "causal_chamber" and args.response == ["all"]):
+        parser.error("--combine-only requires --experiment causal_chamber --response all")
     if args.experiment == "causal_chamber" and args.response is not None and len(args.response) != 1:
         if args.loss_file is not None:
             parser.error("Multiple Causal Chamber responses require --loss-dir, not --loss-file")
@@ -47,13 +51,15 @@ def main() -> None:
     if args.experiment == "causal_chamber" and args.response == ["all"]:
         if args.loss_file is not None:
             parser.error("--response all requires --loss-dir, not --loss-file")
-        for response in ("ir_1", "ir_2", "ir_3"):
-            _score_one(
-                args,
-                args.loss_dir / response / "losses",
-                args.score_file / response / "scores.json",
-                None if args.aggregate_file is None else args.aggregate_file / response / "aggregate_scores.json",
-            )
+        if not args.combine_only:
+            for response in ("ir_1", "ir_2", "ir_3"):
+                _score_one(
+                    args,
+                    args.loss_dir / response / "losses",
+                    args.score_file / response / "scores.json",
+                    None,
+                )
+        _combine_causal_chamber_scores(args.score_file, args.aggregate_file)
         return
     _score_one(args, args.loss_file if args.loss_file is not None else args.loss_dir,
                args.score_file, args.aggregate_file)
@@ -127,6 +133,32 @@ def _score_file_has_method(path: Path, method: str) -> bool:
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"Cannot read existing score file {path}") from error
     return any(row.get("method_name") == method for row in rows)
+
+
+def _combine_causal_chamber_scores(score_root: Path, aggregate_root: Path | None) -> None:
+    """Pool response/environment task scores into one global causal cohort."""
+    rows: list[dict] = []
+    for response in ("ir_1", "ir_2", "ir_3"):
+        source = score_root / response / "scores.json"
+        if not source.exists():
+            raise FileNotFoundError(
+                f"Missing {source}; score every response before creating the pooled aggregate"
+            )
+        response_rows = json.loads(source.read_text(encoding="utf-8"))
+        for row in response_rows:
+            row = dict(row)
+            row["target_name"] = f"{response}/{row['target_name']}"
+            rows.append(row)
+    destination = score_root / "scores.json"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    rows.sort(key=lambda row: (
+        row["target_name"], row["method_name"], row["score_kind"], row["start_budget"]
+    ))
+    destination.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    if aggregate_root is not None:
+        aggregate_destination = aggregate_root / "aggregate_scores.json"
+        aggregate_task_first_scores(destination, output_file=aggregate_destination)
+    print(f"Saved pooled Causal Chamber task scores to {destination}.")
 
 
 class _ProgressBar:

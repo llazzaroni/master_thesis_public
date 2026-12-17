@@ -122,8 +122,10 @@ then use `--experiment causal_chamber` with the usual loss, score, aggregate,
 and output paths.
 
 Score all three completed response experiments in one sequential command by
-passing their common parent paths. This writes `scores.json` and
-`aggregate_scores.json` beneath each response directory:
+passing their common parent paths. This retains each response's task-score
+rows beneath its own directory, then writes one response-prefixed pooled
+`scores.json` and `aggregate_scores.json` at the common parent. The latter is
+the final aggregate across every response/environment task:
 
 ```bash
 python -m run_scoring \
@@ -136,6 +138,10 @@ python -m run_scoring \
   --bootstrap-replicates 500 \
   --seed 42
 ```
+
+If the per-response score files already exist, recreate only the pooled score
+and aggregate artifacts without bootstrapping again by adding `--combine-only`
+to that command.
 
 To train all three response tasks sequentially in one command, use
 `--response all` and make `--output-dir` their common parent. Artifacts are
