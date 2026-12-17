@@ -38,32 +38,24 @@ def main() -> None:
     parser.add_argument("--log10-sigma-squared", type=float, default=.4)
     parser.add_argument("--log10-tau-squared", type=float, default=-.12493873660829995)
     args = parser.parse_args()
-    destinations = (
-        [args.output_file]
-        if args.output_file is not None
-        else [args.output_dir / f"{method}.npz" for method in args.methods]
-    )
-    method_groups = (
-        [tuple(args.methods)]
-        if args.output_file is not None
-        else [(method,) for method in args.methods]
-    )
     metadata: dict
     if args.experiment == "theoretical":
-        for destination, methods in zip(destinations, method_groups, strict=True):
-            result = run_theoretical_experiment(
-                output_file=destination, methods=methods, seed=args.seed,
-                subset_seed=args.subset_seed, n_subsets=args.n_subsets,
-                num_beta0_draws=args.num_beta0_draws,
-                source_samples_per_environment=args.source_samples_per_environment,
-                target_train_samples=args.target_train_samples,
-                test_samples_per_environment=args.test_samples_per_environment,
-                log10_sigma_squared=args.log10_sigma_squared,
-                log10_tau_squared=args.log10_tau_squared, evaluate=False, plots=False,
-            )
-            metadata = {"experiment": "theoretical", "sigma_squared": result.data.sigma_squared,
-                        "tau_squared": result.data.tau_squared, "seed": args.seed,
-                        "subset_seed": args.subset_seed}
+        result = run_theoretical_experiment(
+            output_file=args.output_file if args.output_file is not None else args.output_dir / ".unused.npz",
+            per_method_output_dir=args.output_dir, methods=tuple(args.methods), seed=args.seed,
+            subset_seed=args.subset_seed, n_subsets=args.n_subsets,
+            num_beta0_draws=args.num_beta0_draws,
+            source_samples_per_environment=args.source_samples_per_environment,
+            target_train_samples=args.target_train_samples,
+            test_samples_per_environment=args.test_samples_per_environment,
+            log10_sigma_squared=args.log10_sigma_squared,
+            log10_tau_squared=args.log10_tau_squared, evaluate=False, plots=False,
+        )
+        metadata = {"experiment": "theoretical", "sigma_squared": result.data.sigma_squared,
+                    "tau_squared": result.data.tau_squared, "seed": args.seed,
+                    "subset_seed": args.subset_seed}
+        destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
+        for destination in destinations:
             _write_metadata(destination, metadata)
             print(f"Saved loss artifact to {destination}.")
     else:
@@ -74,14 +66,16 @@ def main() -> None:
             seed=args.seed, train_fraction=args.train_fraction,
         )
         metadata = {"experiment": "csv", "seed": args.seed, "subset_seed": args.subset_seed}
-        for destination, methods in zip(destinations, method_groups, strict=True):
-            tasks = iter_tasks_from_directory(
-                args.data_dir, args.target_column, n_subsets=args.n_subsets,
-                seed=args.subset_seed, split_seed=args.seed, split_file=args.split_file,
-                train_fraction=args.train_fraction,
-            )
-            evaluations = run_experiment(tasks, test, methods)
-            save_experiment(destination, evaluations, loss="mse", optimizer="pseudoinverse")
+        tasks = iter_tasks_from_directory(
+            args.data_dir, args.target_column, n_subsets=args.n_subsets,
+            seed=args.subset_seed, split_seed=args.seed, split_file=args.split_file,
+            train_fraction=args.train_fraction,
+        )
+        evaluations = run_experiment(tasks, test, args.methods)
+        destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
+        for destination, method in zip(destinations, args.methods if args.output_dir is not None else [None], strict=True):
+            saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]
+            save_experiment(destination, saved, loss="mse", optimizer="pseudoinverse")
             _write_metadata(destination, metadata)
             print(f"Saved loss artifact to {destination}.")
 

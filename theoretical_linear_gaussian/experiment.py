@@ -76,6 +76,7 @@ def run_theoretical_experiment(
     score_output_file: str | Path | None = None,
     plot_output_dir: str | Path | None = None,
     plots: bool = True,
+    per_method_output_dir: str | Path | None = None,
     **generator_parameters: object,
 ) -> TheoreticalExperiment:
     """Run leave-one-environment-out experiments for independent beta_0 draws.
@@ -101,7 +102,12 @@ def run_theoretical_experiment(
     if missing:
         raise ValueError(f"Unknown methods: {sorted(missing)}")
     output_path = Path(output_file)
-    if append and output_path.exists():
+    method_output_dir = Path(per_method_output_dir) if per_method_output_dir is not None else None
+    if append and method_output_dir is not None and method_output_dir.exists():
+        print(f"Loading existing per-method loss artifacts: {method_output_dir}", flush=True)
+        existing = load_experiment(method_output_dir, method_names=methods)
+        print(f"Loaded {len(existing)} existing evaluations.", flush=True)
+    elif append and output_path.exists():
         size_mib = output_path.stat().st_size / 2**20
         print(f"Loading existing loss artifact ({size_mib:.0f} MiB): {output_path}", flush=True)
         existing = load_experiment(output_path)
@@ -145,8 +151,14 @@ def run_theoretical_experiment(
         )
     training_progress.close()
     evaluations = _merge_evaluations(existing, new_evaluations)
-    print("Writing merged loss artifact...", flush=True)
-    save_experiment(output_path, evaluations, loss="mse", optimizer="pseudoinverse")
+    print("Writing loss artifact(s)...", flush=True)
+    if method_output_dir is None:
+        save_experiment(output_path, evaluations, loss="mse", optimizer="pseudoinverse")
+    else:
+        for method in methods:
+            method_evaluations = [item for item in evaluations if item.method_name == method]
+            save_experiment(method_output_dir / f"{method}.npz", method_evaluations,
+                            loss="mse", optimizer="pseudoinverse")
     scoring_progress = _ProgressBar(
         "Scoring",
         _expected_bootstraps(task_lists, evaluations, bootstrap_replicates),
