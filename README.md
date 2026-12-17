@@ -121,6 +121,22 @@ separate output directory but the same split manifest. Scoring and plotting
 then use `--experiment causal_chamber` with the usual loss, score, aggregate,
 and output paths.
 
+Score all three completed response experiments in one sequential command by
+passing their common parent paths. This writes `scores.json` and
+`aggregate_scores.json` beneath each response directory:
+
+```bash
+python -m run_scoring \
+  --experiment causal_chamber \
+  --response all \
+  --loss-dir /cluster/scratch/llazzaroni/causal_chamber \
+  --score-file /cluster/scratch/llazzaroni/causal_chamber \
+  --aggregate-file /cluster/scratch/llazzaroni/causal_chamber \
+  --methods tradaboost_r2 \
+  --bootstrap-replicates 500 \
+  --seed 42
+```
+
 To train all three response tasks sequentially in one command, use
 `--response all` and make `--output-dir` their common parent. Artifacts are
 written beneath `<output-dir>/<response>/losses/` to prevent task-name

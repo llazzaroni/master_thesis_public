@@ -22,17 +22,51 @@ def main() -> None:
     parser.add_argument("--aggregate-file", type=Path)
     parser.add_argument("--metadata-file", type=Path)
     parser.add_argument("--sigma-squared", type=float)
+    parser.add_argument("--response", nargs="+", choices=("ir_1", "ir_2", "ir_3", "all"),
+                        help="Causal Chamber response column(s), or 'all'.")
     parser.add_argument("--methods", nargs="+",
                         help="Score only these methods; task-score rows replace prior rows for them.")
     parser.add_argument("--bootstrap-replicates", type=int, default=500)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    loss_input = args.loss_file if args.loss_file is not None else args.loss_dir
+    if args.response is not None and args.experiment != "causal_chamber":
+        parser.error("--response is only valid for --experiment causal_chamber")
+    if args.response is not None and "all" in args.response and len(args.response) != 1:
+        parser.error("--response all cannot be combined with individual responses")
+    if args.experiment == "causal_chamber" and args.response is not None and len(args.response) != 1:
+        if args.loss_file is not None:
+            parser.error("Multiple Causal Chamber responses require --loss-dir, not --loss-file")
+        for response in args.response:
+            _score_one(
+                args,
+                args.loss_dir / response / "losses",
+                args.score_file / response / "scores.json",
+                None if args.aggregate_file is None else args.aggregate_file / response / "aggregate_scores.json",
+            )
+        return
+    if args.experiment == "causal_chamber" and args.response == ["all"]:
+        if args.loss_file is not None:
+            parser.error("--response all requires --loss-dir, not --loss-file")
+        for response in ("ir_1", "ir_2", "ir_3"):
+            _score_one(
+                args,
+                args.loss_dir / response / "losses",
+                args.score_file / response / "scores.json",
+                None if args.aggregate_file is None else args.aggregate_file / response / "aggregate_scores.json",
+            )
+        return
+    _score_one(args, args.loss_file if args.loss_file is not None else args.loss_dir,
+               args.score_file, args.aggregate_file)
+
+
+def _score_one(args: argparse.Namespace, loss_input: Path, score_file: Path,
+               aggregate_file: Path | None) -> None:
+    """Score one artifact directory; multi-response mode invokes this per IR task."""
     sigma = args.sigma_squared
     if sigma is None and args.metadata_file is not None:
         sigma = json.loads(args.metadata_file.read_text()).get("sigma_squared")
-    if sigma is None and args.loss_dir is not None:
-        metadata_files = sorted(args.loss_dir.glob("*.metadata.json"))
+    if sigma is None and loss_input.is_dir():
+        metadata_files = sorted(loss_input.glob("*.metadata.json"))
         if metadata_files:
             sigma = json.loads(metadata_files[0].read_text()).get("sigma_squared")
     if args.experiment == "theoretical" and sigma is None:
@@ -42,8 +76,8 @@ def main() -> None:
         else set(args.methods) | {"source_only_ols", "target_only_ols"}
     )
     artifact_count = (
-        len([path for path in args.loss_dir.glob("*.npz") if required_methods is None or path.stem in required_methods])
-        if args.loss_dir is not None else 1
+        len([path for path in loss_input.glob("*.npz") if required_methods is None or path.stem in required_methods])
+        if loss_input.is_dir() else 1
     )
     loading_progress = _ProgressBar("Loading loss artifacts", artifact_count)
     evaluations = load_experiment(
@@ -65,7 +99,7 @@ def main() -> None:
     if (
         args.methods is not None
         and "source_only_ols" not in methods_to_score
-        and not _score_file_has_method(args.score_file, "source_only_ols")
+        and not _score_file_has_method(score_file, "source_only_ols")
     ):
         methods_to_score.append("source_only_ols")
     target_count = len({item.target_name for item in evaluations})
@@ -74,14 +108,14 @@ def main() -> None:
     )
     score_experiment_file(loss_input, methods=methods_to_score, oracle_mse_by_target=oracle,
                           bootstrap_replicates=args.bootstrap_replicates, seed=args.seed,
-                          on_bootstrap=task_progress.update, output_file=args.score_file,
+                          on_bootstrap=task_progress.update, output_file=score_file,
                           append=True)
     task_progress.close()
-    if args.aggregate_file is not None:
+    if aggregate_file is not None:
         aggregate_task_first_scores(
-            args.score_file, output_file=args.aggregate_file,
+            score_file, output_file=aggregate_file,
         )
-    print(f"Saved task scores to {args.score_file}.")
+    print(f"Saved task scores to {score_file}.")
 
 
 def _score_file_has_method(path: Path, method: str) -> bool:

@@ -11,7 +11,7 @@ python -m run_training \
   --response all \
   --split-file /cluster/scratch/llazzaroni/causal_chamber/splits.json \
   --output-dir /cluster/scratch/llazzaroni/causal_chamber \
-  --methods pseudo_lasso_centered \
+  --methods tradaboost_r2 \
   --seed 42 \
   --subset-seed 7
 
@@ -23,6 +23,16 @@ python -m run_scoring \
   --score-file /cluster/scratch/llazzaroni/theretical_v3/scores.json \
   --aggregate-file /cluster/scratch/llazzaroni/theretical_v3/aggregate_scores.json \
   --methods best_source_ols \
+  --bootstrap-replicates 500 \
+  --seed 42
+
+python -m run_scoring \
+  --experiment causal_chamber \
+  --response all \
+  --loss-dir /cluster/scratch/llazzaroni/causal_chamber \
+  --score-file /cluster/scratch/llazzaroni/causal_chamber \
+  --aggregate-file /cluster/scratch/llazzaroni/causal_chamber \
+  --methods mixed_risk hypothesis_transfer_rls pseudo_lasso_centered stability_centered_elastic_net \
   --bootstrap-replicates 500 \
   --seed 42
 
