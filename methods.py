@@ -44,7 +44,7 @@ Algorithm = Callable[..., PredictiveModel]
 
 # These methods depend only on the sources selected by the held-out target,
 # never on a target subset.  The experiment runner caches one fit per target.
-SOURCE_ONLY_METHOD_NAMES = frozenset(("source_only_ols", "groupdro"))
+SOURCE_ONLY_METHOD_NAMES = frozenset(("source_only_ols",))
 
 
 @dataclass(frozen=True)
@@ -76,135 +76,31 @@ def source_only_ols(
     return fit_linear_regression(x_source, y_source, loss=loss, optimizer=optimizer)
 
 
-def groupdro(
+def best_source_ols(
     task: AdaptationTask,
     *,
     loss: LossName = "mse",
     optimizer: OptimizerName = "pseudoinverse",
 ) -> LinearModel:
-    """Source-only GroupDRO linear regression over source environments.
+    """Select the single source OLS model with lowest selected-target MSE.
 
-    Each source environment is a predefined group.  We minimize its worst
-    empirical MSE plus an L2 penalty, and choose that penalty using held-out
-    source rows and the same worst-group criterion.  Target rows and labels
-    are never accessed, making the method invariant across target budgets and
-    subsets for a fixed held-out target environment.
+    Every source environment supplies one no-intercept OLS fit. The permitted
+    target subset acts as validation data to select among them; the selected
+    source beta is returned unchanged. This is intentionally target-adaptive,
+    so it is refitted for every budget/subset rather than cached as source-only.
     """
-    if loss != "mse":
-        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
-    if optimizer != "pseudoinverse":
-        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
-    try:
-        from scipy.optimize import minimize
-    except ImportError as error:  # pragma: no cover
-        raise ImportError("groupdro requires scipy") from error
-    groups = [(environment.x, environment.y) for environment in task.source_environments.values()]
-    if not groups:
-        raise ValueError("groupdro requires at least one source environment")
-    dimension = groups[0][0].shape[1]
-    if any(x.shape[1] != dimension for x, _ in groups):
-        raise ValueError("All source environments must share a feature dimension")
-    train_groups, validation_groups = _groupdro_source_split(groups, task.target_name)
-    lambda_grid = _groupdro_lambda_grid(train_groups)
-    best_lambda, best_validation_loss = lambda_grid[0], np.inf
-    for regularization in lambda_grid:
-        coefficients = _fit_groupdro(train_groups, regularization, minimize)
-        validation_loss = max(_mean_square_error(x @ coefficients, y) for x, y in validation_groups)
-        if validation_loss < best_validation_loss:
-            best_lambda, best_validation_loss = regularization, validation_loss
-    return LinearModel(coefficients=_fit_groupdro(groups, best_lambda, minimize))
-
-
-def _groupdro_source_split(groups: list[tuple[np.ndarray, np.ndarray]], target_name: str
-                           ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray]]]:
-    """Split every source group deterministically for source-only tuning."""
-    train, validation = [], []
-    for index, (x, y) in enumerate(groups):
-        if x.shape[0] < 2:
-            raise ValueError("groupdro needs at least two rows in every source environment")
-        seed = int.from_bytes(hashlib.sha256(f"groupdro:{target_name}:{index}".encode()).digest()[:8], "big")
-        permutation = np.random.default_rng(seed).permutation(x.shape[0])
-        validation_count = max(1, x.shape[0] // 5)
-        validation_rows, train_rows = permutation[:validation_count], permutation[validation_count:]
-        train.append((x[train_rows], y[train_rows]))
-        validation.append((x[validation_rows], y[validation_rows]))
-    return train, validation
-
-
-def _groupdro_lambda_grid(groups: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-    x = np.concatenate([item[0] for item in groups])
-    y = np.concatenate([item[1] for item in groups])
-    feature_scale = float(np.trace(x.T @ x) / (x.shape[0] * x.shape[1]))
-    outcome_scale = float(np.mean(y**2))
-    scale = outcome_scale / feature_scale if feature_scale > 0 and outcome_scale > 0 else 1.0
-    return scale * np.logspace(-6, 1, 8)
-
-
-def _fit_groupdro(groups: list[tuple[np.ndarray, np.ndarray]], regularization: float, minimize) -> np.ndarray:
-    """Solve min_beta max_group MSE_g(beta) + regularization*||beta||²."""
-    dimension = groups[0][0].shape[1]
-    pooled_x = np.concatenate([item[0] for item in groups])
-    pooled_y = np.concatenate([item[1] for item in groups])
-    initial_beta = np.linalg.pinv(pooled_x) @ pooled_y
-    # Start strictly inside the epigraph.  Starting exactly on every active
-    # constraint makes SLSQP occasionally report a line-search failure even
-    # though the underlying convex program is perfectly well posed.
-    initial_t = max(_mean_square_error(x @ initial_beta, y) for x, y in groups)
-    initial_t += 1e-6 * max(1.0, initial_t)
-    def objective(parameters):
-        beta, upper_loss = parameters[:dimension], parameters[-1]
-        return float(upper_loss + regularization * (beta @ beta))
-    def jacobian(parameters):
-        beta = parameters[:dimension]
-        return np.concatenate((2.0 * regularization * beta, np.array([1.0])))
-    constraints = []
-    for x, y in groups:
-        def constraint(parameters, x=x, y=y):
-            return parameters[-1] - _mean_square_error(x @ parameters[:dimension], y)
-        def constraint_jacobian(parameters, x=x, y=y):
-            beta = parameters[:dimension]
-            gradient = -2.0 * x.T @ (x @ beta - y) / x.shape[0]
-            return np.concatenate((gradient, np.array([1.0])))
-        constraints.append({"type": "ineq", "fun": constraint, "jac": constraint_jacobian})
-    result = minimize(
-        objective, np.concatenate((initial_beta, np.array([initial_t]))), jac=jacobian,
-        bounds=[(None, None)] * dimension + [(0.0, None)], constraints=constraints,
-        method="SLSQP", options={"ftol": 1e-8, "maxiter": 2000},
-    )
-    beta = np.asarray(result.x[:dimension], dtype=np.float64)
-    maximum_loss = max(_mean_square_error(x @ beta, y) for x, y in groups)
-    # Status 8 ("positive directional derivative") is a known SLSQP
-    # termination message at a feasible optimum.  The returned point remains
-    # a valid GroupDRO solution when it satisfies the epigraph constraints to
-    # numerical tolerance, so do not discard a good convex-program solution.
-    feasible = (
-        np.all(np.isfinite(beta))
-        and np.isfinite(result.x[-1])
-        and result.x[-1] + 1e-7 * max(1.0, maximum_loss) >= maximum_loss
-    )
-    if not result.success and not feasible:
-        # A second interior start avoids a rare SLSQP line-search stall from
-        # the pooled-OLS initialization without changing the convex program.
-        zero_t = max(_mean_square_error(np.zeros_like(y), y) for _, y in groups)
-        retry_initial = np.concatenate(
-            (np.zeros(dimension), np.array([zero_t + 1e-6 * max(1.0, zero_t)]))
-        )
-        retry = minimize(
-            objective, retry_initial,
-            jac=jacobian, bounds=[(None, None)] * dimension + [(0.0, None)],
-            constraints=constraints, method="SLSQP", options={"ftol": 1e-8, "maxiter": 2000},
-        )
-        result = retry
-        beta = np.asarray(result.x[:dimension], dtype=np.float64)
-        maximum_loss = max(_mean_square_error(x @ beta, y) for x, y in groups)
-        feasible = (
-            np.all(np.isfinite(beta))
-            and np.isfinite(result.x[-1])
-            and result.x[-1] + 1e-7 * max(1.0, maximum_loss) >= maximum_loss
-        )
-    if not result.success and not feasible:
-        raise RuntimeError(f"GroupDRO optimization failed: {result.message}")
-    return beta
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    candidates: list[np.ndarray] = []
+    for name in sorted(task.source_environments):
+        environment = task.source_environments[name]
+        source_x, source_y = _validate_regression_data(environment.x, environment.y)
+        if source_x.shape[1] != target_x.shape[1]:
+            raise ValueError("All source and target environments must share a feature dimension")
+        candidates.append(fit_linear_regression(source_x, source_y, loss=loss, optimizer=optimizer).coefficients)
+    if not candidates:
+        raise ValueError("best_source_ols requires at least one source environment")
+    losses = [_mean_square_error(target_x @ coefficients, target_y) for coefficients in candidates]
+    return LinearModel(coefficients=candidates[int(np.argmin(losses))])
 
 
 def target_only_ols(
@@ -215,6 +111,73 @@ def target_only_ols(
 ) -> LinearModel:
     """Fit OLS only on the target subset assigned to this task."""
     return fit_linear_regression(task.target_x, task.target_y, loss=loss, optimizer=optimizer)
+
+
+def mixed_risk(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Cross-validated mixed empirical-risk regression.
+
+    For a source-risk weight ``lambda`` this minimizes
+
+    ``lambda * mean_source_squared_error + (1-lambda) * mean_target_squared_error``.
+
+    A deterministic five-fold split of the permitted target subset selects
+    ``lambda`` by target validation error.  Source rows remain in every fold's
+    training objective and never enter validation.  The selected objective is
+    then refitted on all permitted target rows.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    from sklearn.model_selection import KFold
+
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_data = [
+        _validate_regression_data(environment.x, environment.y)
+        for environment in task.source_environments.values()
+    ]
+    if not source_data:
+        raise ValueError("mixed_risk requires at least one source environment")
+    if any(x.shape[1] != target_x.shape[1] for x, _ in source_data):
+        raise ValueError("All source and target environments must share a feature dimension")
+    source_x = np.concatenate([item[0] for item in source_data])
+    source_y = np.concatenate([item[1] for item in source_data])
+    lambdas = np.linspace(0.0, 1.0, 21)
+    source_gram = source_x.T @ source_x / source_x.shape[0]
+    source_cross = source_x.T @ source_y / source_x.shape[0]
+
+    def fit(rows: np.ndarray, source_weight: float) -> np.ndarray:
+        if source_weight == 0.0:
+            return np.linalg.pinv(target_x[rows]) @ target_y[rows]
+        if source_weight == 1.0:
+            return np.linalg.pinv(source_x) @ source_y
+        target_gram = target_x[rows].T @ target_x[rows] / rows.size
+        target_cross = target_x[rows].T @ target_y[rows] / rows.size
+        # These are the normal equations for the stated average-risk
+        # objective. Computing them directly avoids repeatedly materializing
+        # the large pooled source design for every fold and lambda.
+        gram = source_weight * source_gram + (1.0 - source_weight) * target_gram
+        cross = source_weight * source_cross + (1.0 - source_weight) * target_cross
+        return np.linalg.pinv(gram) @ cross
+
+    folds = min(5, target_x.shape[0])
+    if folds < 2:
+        return LinearModel(coefficients=fit(np.arange(target_x.shape[0]), 0.0))
+    entropy = f"mixed-risk:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    validation_losses = np.zeros(lambdas.size, dtype=np.float64)
+    splitter = KFold(n_splits=folds, shuffle=True, random_state=seed % 2**32)
+    for training_rows, validation in splitter.split(target_x):
+        for index, source_weight in enumerate(lambdas):
+            coefficients = fit(training_rows, float(source_weight))
+            validation_losses[index] += np.sum((target_x[validation] @ coefficients - target_y[validation]) ** 2)
+    selected = float(lambdas[int(np.argmin(validation_losses))])
+    return LinearModel(coefficients=fit(np.arange(target_x.shape[0]), selected))
 
 
 def pseudo_lasso_centered(
@@ -233,7 +196,6 @@ def pseudo_lasso_centered(
         raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
     if optimizer != "pseudoinverse":
         raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
-    from causal_chamber.estimators import screen_sources
     from sklearn.linear_model import LassoCV
     from sklearn.model_selection import KFold
 
@@ -249,9 +211,9 @@ def pseudo_lasso_centered(
         raise ValueError("pseudo_lasso_centered requires at least one source environment")
     entropy = f"pseudo-lasso-centered:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
     seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
-    screen = screen_sources(source_data, fit_intercept=False)
+    mean_source_coefficients, invariant_support = _screen_pseudo_lasso_sources(source_data)
     centre = np.zeros(target_x.shape[1], dtype=np.float64)
-    centre[screen.invariant_support] = screen.mean_coefficients[screen.invariant_support]
+    centre[invariant_support] = mean_source_coefficients[invariant_support]
     residual = target_y - target_x @ centre
     lambda_max = float(np.max(np.abs(target_x.T @ residual / target_x.shape[0]), initial=0.0))
     if lambda_max == 0.0:
@@ -262,6 +224,54 @@ def pseudo_lasso_centered(
         alphas=alphas, cv=folds, fit_intercept=False, max_iter=20_000,
     ).fit(target_x, residual)
     return LinearModel(coefficients=centre + np.asarray(correction.coef_, dtype=np.float64))
+
+
+def _screen_pseudo_lasso_sources(
+    source_data: list[tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the no-intercept source screen used by centered Pseudo-Lasso.
+
+    This is intentionally local to the main experiment code: one minimum-norm
+    OLS estimate is obtained per source, and a coordinate is retained only if
+    it is identified, sign-consistent, detectable, and stable across sources.
+    It reproduces the prior causal-chamber screen's default thresholds without
+    importing that experiment package.
+    """
+    coefficients, standard_errors, identified = [], [], []
+    for x, y in source_data:
+        scale = np.sqrt(np.mean(x ** 2, axis=0))
+        scale[scale < 1e-12] = 1.0
+        standardized_x = x / scale
+        beta_standardized = np.linalg.pinv(standardized_x) @ y
+        inverse = np.linalg.pinv(standardized_x)
+        rank = int(np.linalg.matrix_rank(standardized_x))
+        residual = y - standardized_x @ beta_standardized
+        sigma_squared = float(residual @ residual) / max(x.shape[0] - rank, 1)
+        coefficients.append(beta_standardized / scale)
+        standard_errors.append(
+            np.sqrt(sigma_squared * np.sum(inverse ** 2, axis=1)) / scale
+        )
+        identified.append(np.isclose(np.diag(inverse @ standardized_x), 1.0, atol=1e-7, rtol=0))
+    coefficient_matrix = np.asarray(coefficients)
+    error_matrix = np.asarray(standard_errors)
+    identified_matrix = np.asarray(identified)
+    invariant: list[int] = []
+    for feature in range(coefficient_matrix.shape[1]):
+        values = coefficient_matrix[:, feature]
+        mean_absolute = float(np.mean(np.abs(values)))
+        stability = float(np.std(values) / (mean_absolute + 1e-8))
+        sign_consistent = bool(np.all(values > 0) or np.all(values < 0))
+        # The original default has z_threshold=0, retaining every nonzero
+        # coordinate subject to the remaining checks.
+        detectable = bool(np.min(np.abs(values)) > 0.0 * np.max(error_matrix[:, feature]))
+        if (
+            bool(np.all(identified_matrix[:, feature]))
+            and sign_consistent
+            and detectable
+            and stability <= 1.0
+        ):
+            invariant.append(feature)
+    return np.mean(coefficient_matrix, axis=0), np.asarray(invariant, dtype=int)
 
 
 def stability_centered_elastic_net(
@@ -732,8 +742,8 @@ def _gart_weights(predictions: np.ndarray, outcome: np.ndarray, objective_matrix
         and abs(np.sum(weights) - 1.0) <= 1e-7
         and _mean_square_error(predictions @ weights, outcome) <= threshold + 1e-7 * max(1.0, threshold)
     )
-    # As for GroupDRO, SLSQP can report a line-search/compatibility status at
-    # an otherwise feasible solution of this convex quadratic program.
+    # SLSQP can report a line-search/compatibility status at an otherwise
+    # feasible solution of this convex quadratic program.
     if not result.success and not feasible:
         raise RuntimeError(f"GART constrained optimization failed: {result.message}")
     return weights
@@ -821,28 +831,9 @@ def tradaboost_r2(
     return TrAdaBoostR2Model(estimator=estimator)
 
 
-def mixed_risk(
-    task: AdaptationTask,
-    *,
-    loss: LossName = "mse",
-    optimizer: OptimizerName = "pseudoinverse",
-) -> LinearModel:
-    """Reserved general mixed-risk method.
-
-    Real-data experiments require a target-data-only tuning rule (for example,
-    cross-validation) for the mixing weight.  The theoretical experiment
-    supplies its own population-tuned override under this same method name.
-    """
-    del task, loss, optimizer
-    raise NotImplementedError(
-        "mixed_risk requires a data-driven mixing-weight selector; "
-        "only the theoretical synthetic experiment currently implements it"
-    )
-
-
 ALGORITHMS: Mapping[str, Algorithm] = {
     "source_only_ols": source_only_ols,
-    "groupdro": groupdro,
+    "best_source_ols": best_source_ols,
     "target_only_ols": target_only_ols,
     "pseudo_lasso_centered": pseudo_lasso_centered,
     "stability_centered_elastic_net": stability_centered_elastic_net,

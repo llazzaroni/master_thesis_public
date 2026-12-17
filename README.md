@@ -34,30 +34,33 @@ without loading or rewriting one another's test losses:
 
 This separation means scoring or figures can be changed without retraining.
 All stages are available for `--experiment theoretical`; training can also use
-headered numeric CSV files through `--experiment csv`.
+headered numeric CSV files through `--experiment csv` and the intervention CSV
+layout through `--experiment causal_chamber`.
 
 ### Available methods
 
 - `source_only_ols`: OLS on all source rows.  It is fitted only once per
   target environment because it does not depend on the target subset.
-- `groupdro`: source-only GroupDRO over the individual source environments.
-  It minimizes their worst empirical MSE with an L2 penalty selected using
-  source-only held-out worst-group loss.  Like source-only OLS, it is fitted
-  once per target environment and reused at all target budgets and subsets.
+- `best_source_ols`: fits one OLS model per source environment and returns the
+  model with the lowest MSE on the permitted target subset. It is
+  target-adaptive and therefore is refitted at every budget/subset.
 - `target_only_ols`: OLS on the selected labelled target rows.
 - `pseudo_lasso_centered`: multi-source centered Pseudo-Lasso.  It screens
   stable source coefficients to form a centre, then fits an all-feature Lasso
   target correction with deterministic five-fold target-subset `LassoCV` and
-  no intercept for compatibility here.
+  no intercept for compatibility here. Its source screen is implemented in
+  this project; it has no dependency on the separate `causal_chamber` code.
 - `stability_centered_elastic_net`: elastic-net counterpart of the ICU
   stability-centred estimator. It uses the coordinatewise median of the
   separately fitted source coefficients as a robust centre, then fits a
   standardized target correction with deterministic five-fold `ElasticNetCV`,
   jointly selecting the penalty and L1/L2 balance. This reusable version does
   not carry over the ICU-specific reliability-weighted custom solver.
-- `mixed_risk`: the population-tuned synthetic-only mixed-risk estimator.  It
-  raises `NotImplementedError` in general CSV experiments until a
-  data-driven tuning rule is added.
+- `mixed_risk`: minimizes a weighted average of pooled-source and target MSE.
+  Its source-risk weight is selected by deterministic five-fold target-only
+  cross-validation; source rows are retained in every CV training fold and
+  never used for validation. The theoretical experiment overrides this with
+  its population-tuned version based on known generation parameters.
 - `hypothesis_transfer_rls`: biased regularized least squares from
   Kuzborskij & Orabona (2013).  It averages the per-source OLS hypotheses and
   chooses a target correction ridge parameter by target-only leave-one-out
@@ -87,6 +90,33 @@ headered numeric CSV files through `--experiment csv`.
 
 All OLS fits use the Moore--Penrose pseudoinverse and therefore return the
 minimum-norm solution when the target problem is underdetermined.
+
+### Causal Chamber example
+
+Use `--experiment causal_chamber` for
+`lt_interventions_standard_v1`. Every CSV below `--data-dir` is one
+environment. For each response (`ir_1`, `ir_2`, or `ir_3`), timestamp/config
+metadata are excluded but the other two IR sensors remain predictors. The
+persistent split manifest deterministically caps an oversized environment at
+1,000 rows before splitting: with the default `--train-fraction .8`, it
+therefore contributes exactly 800 train and 200 test rows.
+
+```bash
+python -m run_training \
+  --experiment causal_chamber \
+  --data-dir /cluster/scratch/llazzaroni/causal_chamber_data/lt_interventions_standard_v1 \
+  --response ir_1 \
+  --split-file results/causal_chamber/splits.json \
+  --output-dir results/causal_chamber/ir_1/losses \
+  --methods source_only_ols target_only_ols pseudo_lasso_centered \
+  --seed 42 \
+  --subset-seed 7
+```
+
+Run the same command with `--response ir_2` and `--response ir_3`, using a
+separate output directory but the same split manifest. Scoring and plotting
+then use `--experiment causal_chamber` with the usual loss, score, aggregate,
+and output paths.
 
 ### Theoretical linear-Gaussian example
 

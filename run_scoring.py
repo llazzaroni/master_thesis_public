@@ -14,7 +14,7 @@ from scoring import aggregate_task_first_scores, score_experiment_file
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("theoretical", "csv"), required=True)
+    parser.add_argument("--experiment", choices=("theoretical", "csv", "causal_chamber"), required=True)
     loss = parser.add_mutually_exclusive_group(required=True)
     loss.add_argument("--loss-file", type=Path, help="One legacy combined loss artifact.")
     loss.add_argument("--loss-dir", type=Path, help="Directory of immutable per-method loss artifacts.")
@@ -56,21 +56,43 @@ def main() -> None:
     missing = set(methods) - set(available_methods)
     if missing:
         parser.error(f"Methods absent from loss artifacts: {sorted(missing)}")
+    methods_to_score = list(methods)
+    # The positive-headroom cohort is defined by source-only OLS.  When a
+    # score artifact is being created for the first time, make sure its
+    # source-only rows are present even if the requested method is different.
+    # On later append-only runs those rows are already immutable, so avoid
+    # needlessly repeating their bootstrap work.
+    if (
+        args.methods is not None
+        and "source_only_ols" not in methods_to_score
+        and not _score_file_has_method(args.score_file, "source_only_ols")
+    ):
+        methods_to_score.append("source_only_ols")
     target_count = len({item.target_name for item in evaluations})
     task_progress = _ProgressBar(
-        "Task scoring", target_count * len(methods) * 2 * 3 * args.bootstrap_replicates
+        "Task scoring", target_count * len(methods_to_score) * 2 * 3 * args.bootstrap_replicates
     )
-    score_experiment_file(loss_input, methods=methods, oracle_mse_by_target=oracle,
+    score_experiment_file(loss_input, methods=methods_to_score, oracle_mse_by_target=oracle,
                           bootstrap_replicates=args.bootstrap_replicates, seed=args.seed,
                           on_bootstrap=task_progress.update, output_file=args.score_file,
                           append=True)
     task_progress.close()
     if args.aggregate_file is not None:
         aggregate_task_first_scores(
-            args.score_file, methods=tuple(sorted(set(methods) | {"source_only_ols"})),
-            output_file=args.aggregate_file,
+            args.score_file, output_file=args.aggregate_file,
         )
     print(f"Saved task scores to {args.score_file}.")
+
+
+def _score_file_has_method(path: Path, method: str) -> bool:
+    """Whether an append-only score artifact already contains one method."""
+    if not path.exists():
+        return False
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read existing score file {path}") from error
+    return any(row.get("method_name") == method for row in rows)
 
 
 class _ProgressBar:

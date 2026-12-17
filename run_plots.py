@@ -13,7 +13,7 @@ from score_plots import plot_score_distributions, plot_task_first_aggregate_hist
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("theoretical", "csv"), required=True)
+    parser.add_argument("--experiment", choices=("theoretical", "csv", "causal_chamber"), required=True)
     loss = parser.add_mutually_exclusive_group(required=True)
     loss.add_argument("--loss-file", type=Path, help="One legacy combined loss artifact.")
     loss.add_argument("--loss-dir", type=Path, help="Directory of immutable per-method loss artifacts.")

@@ -6,15 +6,19 @@ import argparse
 import json
 from pathlib import Path
 
-from adaptation_loop import iter_tasks_from_directory
-from data_loading import load_test_environments
+from adaptation_loop import iter_adaptation_tasks, iter_tasks_from_directory
+from data_loading import (
+    load_causal_chamber_test_environments,
+    load_causal_chamber_train_environments,
+    load_test_environments,
+)
 from experiment_runner import run_experiment, save_experiment
 from theoretical_linear_gaussian.experiment import run_theoretical_experiment
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("theoretical", "csv"), required=True)
+    parser.add_argument("--experiment", choices=("theoretical", "csv", "causal_chamber"), required=True)
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--output-file", type=Path,
                         help="Legacy combined loss artifact.")
@@ -29,6 +33,8 @@ def main() -> None:
     parser.add_argument("--n-subsets", type=int, default=5)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--target-column")
+    parser.add_argument("--response", choices=("ir_1", "ir_2", "ir_3"),
+                        help="Causal Chamber response column.")
     parser.add_argument("--split-file", type=Path)
     parser.add_argument("--train-fraction", type=float, default=.8)
     parser.add_argument("--num-beta0-draws", type=int, default=20)
@@ -58,7 +64,7 @@ def main() -> None:
         for destination in destinations:
             _write_metadata(destination, metadata)
             print(f"Saved loss artifact to {destination}.")
-    else:
+    elif args.experiment == "csv":
         if args.data_dir is None or args.target_column is None:
             parser.error("--experiment csv requires --data-dir and --target-column")
         test = load_test_environments(
@@ -72,6 +78,32 @@ def main() -> None:
             train_fraction=args.train_fraction,
         )
         evaluations = run_experiment(tasks, test, args.methods)
+        destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
+        for destination, method in zip(destinations, args.methods if args.output_dir is not None else [None], strict=True):
+            saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]
+            save_experiment(destination, saved, loss="mse", optimizer="pseudoinverse")
+            _write_metadata(destination, metadata)
+            print(f"Saved loss artifact to {destination}.")
+    else:
+        if args.data_dir is None or args.response is None:
+            parser.error("--experiment causal_chamber requires --data-dir and --response")
+        test = load_causal_chamber_test_environments(
+            args.data_dir, args.response, split_file=args.split_file,
+            seed=args.seed, train_fraction=args.train_fraction,
+        )
+        train = load_causal_chamber_train_environments(
+            args.data_dir, args.response, split_file=args.split_file,
+            seed=args.seed, train_fraction=args.train_fraction,
+        )
+        metadata = {
+            "experiment": "causal_chamber", "response": args.response,
+            "seed": args.seed, "subset_seed": args.subset_seed,
+            "train_fraction": args.train_fraction, "max_rows_per_environment": 1000,
+        }
+        evaluations = run_experiment(
+            iter_adaptation_tasks(train, n_subsets=args.n_subsets, seed=args.subset_seed),
+            test, args.methods,
+        )
         destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
         for destination, method in zip(destinations, args.methods if args.output_dir is not None else [None], strict=True):
             saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]

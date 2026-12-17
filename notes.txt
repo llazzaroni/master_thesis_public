@@ -12,12 +12,13 @@ python -m run_scoring \
   --loss-dir /cluster/scratch/llazzaroni/theretical_v3 \
   --score-file /cluster/scratch/llazzaroni/theretical_v3/scores.json \
   --aggregate-file /cluster/scratch/llazzaroni/theretical_v3/aggregate_scores.json \
+  --methods tradaboost_r2 \
   --bootstrap-replicates 500 \
   --seed 42
 
 python -m run_plots \
   --experiment theoretical \
-  --loss-dir results/theoretical_v3/losses \
-  --score-file results/theoretical_v3/scores.json \
-  --aggregate-file results/theoretical_v3/aggregate_scores.json \
-  --output-dir results/theoretical_v3/plots
+  --loss-dir /cluster/scratch/llazzaroni/theretical_v3 \
+  --score-file /cluster/scratch/llazzaroni/theretical_v3/scores.json \
+  --aggregate-file /cluster/scratch/llazzaroni/theretical_v3/aggregate_scores.json \
+  --output-dir /cluster/scratch/llazzaroni/theretical_v3/plots

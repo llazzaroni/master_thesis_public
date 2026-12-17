@@ -34,6 +34,76 @@ class Environment:
 EnvironmentSet = dict[str, Environment]
 
 
+# Causal Chamber records describe interventions and the operating setup rather
+# than measured predictors.  The remaining columns are numeric sensor/process
+# features.  In particular, the two IR sensors other than the response stay
+# available as predictors.
+CAUSAL_CHAMBER_METADATA_COLUMNS = frozenset(
+    {"timestamp", "config", "counter", "flag", "intervention", "camera"}
+)
+CAUSAL_CHAMBER_RESPONSES = frozenset({"ir_1", "ir_2", "ir_3"})
+CAUSAL_CHAMBER_MAX_ROWS_PER_ENVIRONMENT = 1_000
+
+
+def load_causal_chamber_environments(
+    data_dir: str | Path,
+    response: str,
+    split_name: str,
+    *,
+    split_file: str | Path | None = None,
+    seed: int = 0,
+    train_fraction: float = .8,
+) -> EnvironmentSet:
+    """Load one Causal Chamber response task as environment-wise arrays.
+
+    Every CSV below ``data_dir`` is an environment.  The persistent manifest
+    first deterministically subsamples an oversized environment to 1,000 rows,
+    then makes the ordinary 80/20-style train/test split.  Thus an environment
+    with more than 1,000 rows contributes exactly 800 train and 200 test rows
+    at the default fraction, while smaller environments retain all rows.
+    """
+    if response not in CAUSAL_CHAMBER_RESPONSES:
+        raise ValueError(
+            f"response must be one of {sorted(CAUSAL_CHAMBER_RESPONSES)}, got {response!r}"
+        )
+    if split_name not in {"train", "test"}:
+        raise ValueError("split_name must be 'train' or 'test'")
+    if train_fraction != .8:
+        raise ValueError("Causal Chamber uses a fixed 80/20 train/test split")
+    root = Path(data_dir).expanduser().resolve()
+    manifest_path = (
+        Path(split_file).expanduser().resolve()
+        if split_file is not None
+        else Path.cwd() / f"{root.name}_causal_chamber_splits.json"
+    )
+    files = _discover_csvs(root)
+    descriptions = {name: _describe_csv(path) for name, path in files.items()}
+    manifest = _create_or_load_causal_chamber_manifest(
+        descriptions, manifest_path, seed=seed, train_fraction=train_fraction
+    )
+    features = _causal_chamber_features(manifest, response)
+    environments: EnvironmentSet = {}
+    for name, info in manifest["environments"].items():
+        x, y = _read_csv(root / name, response, features)
+        rows = np.asarray(info["splits"][split_name], dtype=int)
+        environments[name] = Environment(name=name, x=x[rows], y=y[rows])
+    return environments
+
+
+def load_causal_chamber_train_environments(
+    data_dir: str | Path, response: str, **kwargs: object,
+) -> EnvironmentSet:
+    """Load deterministic Causal Chamber target/source training rows."""
+    return load_causal_chamber_environments(data_dir, response, "train", **kwargs)
+
+
+def load_causal_chamber_test_environments(
+    data_dir: str | Path, response: str, **kwargs: object,
+) -> EnvironmentSet:
+    """Load deterministic Causal Chamber target test rows."""
+    return load_causal_chamber_environments(data_dir, response, "test", **kwargs)
+
+
 def load_train_environments(
     data_dir: str | Path,
     target_column: str,
@@ -115,6 +185,104 @@ def _resolve_features(
     if missing:
         raise ValueError(f"Target/features are missing from environments: {missing}")
     return features
+
+
+def _causal_chamber_features(manifest: Mapping, response: str) -> tuple[str, ...]:
+    environments = manifest["environments"]
+    first_columns = tuple(next(iter(environments.values()))["columns"])
+    features = tuple(
+        column for column in first_columns
+        if column != response and column not in CAUSAL_CHAMBER_METADATA_COLUMNS
+    )
+    if not features:
+        raise ValueError("Causal Chamber feature selection produced no predictors")
+    required = set((*features, response))
+    missing = {
+        name: sorted(required - set(info["columns"]))
+        for name, info in environments.items()
+        if required - set(info["columns"])
+    }
+    if missing:
+        raise ValueError(f"Causal Chamber columns differ across environments: {missing}")
+    return features
+
+
+def _create_or_load_causal_chamber_manifest(
+    descriptions: Mapping[str, dict], manifest_path: Path, *, seed: int, train_fraction: float,
+) -> dict:
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _verify_causal_chamber_manifest(manifest, descriptions, seed, train_fraction)
+        return manifest
+    environments: dict[str, dict] = {}
+    for name, info in descriptions.items():
+        indices = np.arange(info["num_rows"], dtype=int)
+        generator = np.random.default_rng(_environment_seed(seed, name))
+        generator.shuffle(indices)
+        selected = indices[:min(CAUSAL_CHAMBER_MAX_ROWS_PER_ENVIRONMENT, len(indices))]
+        n_train = int(len(selected) * train_fraction)
+        if n_train == 0 or n_train == len(selected):
+            raise ValueError(f"{name} has too few retained rows for a nonempty train/test split")
+        environments[name] = {
+            **info,
+            "retained_rows": selected.tolist(),
+            "splits": {"train": selected[:n_train].tolist(), "test": selected[n_train:].tolist()},
+        }
+    manifest = {
+        "version": 1,
+        "dataset": "causal_chamber",
+        "seed": seed,
+        "train_fraction": train_fraction,
+        "max_rows_per_environment": CAUSAL_CHAMBER_MAX_ROWS_PER_ENVIRONMENT,
+        "environments": environments,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with manifest_path.open("x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except FileExistsError:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _verify_causal_chamber_manifest(manifest, descriptions, seed, train_fraction)
+    return manifest
+
+
+def _verify_causal_chamber_manifest(
+    manifest: Mapping, descriptions: Mapping[str, dict], seed: int, train_fraction: float,
+) -> None:
+    required = {
+        "version": 1,
+        "dataset": "causal_chamber",
+        "seed": seed,
+        "train_fraction": train_fraction,
+        "max_rows_per_environment": CAUSAL_CHAMBER_MAX_ROWS_PER_ENVIRONMENT,
+    }
+    if any(manifest.get(key) != value for key, value in required.items()):
+        raise ValueError("Causal Chamber split manifest settings differ; choose its original seed and train_fraction")
+    environments = manifest.get("environments")
+    if not isinstance(environments, dict) or set(environments) != set(descriptions):
+        raise ValueError("Environment files differ from the saved Causal Chamber split manifest")
+    for name, current in descriptions.items():
+        saved = environments[name]
+        if any(saved.get(key) != value for key, value in current.items()):
+            raise ValueError(f"Environment data changed since the split was created: {name}")
+        retained = saved.get("retained_rows", [])
+        expected_count = min(CAUSAL_CHAMBER_MAX_ROWS_PER_ENVIRONMENT, current["num_rows"])
+        splits = saved.get("splits", {})
+        combined = splits.get("train", []) + splits.get("test", [])
+        if (
+            len(retained) != expected_count
+            or len(set(retained)) != expected_count
+            or any(not isinstance(row, int) or row < 0 or row >= current["num_rows"] for row in retained)
+            or set(combined) != set(retained)
+            or len(combined) != len(retained)
+            or not splits.get("train") or not splits.get("test")
+        ):
+            raise ValueError(f"Invalid retained-row or train/test split assignment for {name}")
+
+
+def _environment_seed(seed: int, name: str) -> int:
+    return int.from_bytes(hashlib.sha256(f"{seed}:{name}".encode()).digest()[:8], "big")
 
 
 def _create_or_load_manifest(

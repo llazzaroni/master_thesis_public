@@ -66,7 +66,7 @@ def run_theoretical_experiment(
     num_beta0_draws: int = DEFAULT_NUM_STRUCTURAL_DRAWS,
     n_subsets: int = 5,
     methods: tuple[str, ...] = (
-        "source_only_ols", "target_only_ols", "mixed_risk", "feature_augmentation",
+        "source_only_ols", "target_only_ols", "mixed_risk",
     ),
     seed: int = 0,
     subset_seed: int = 0,
