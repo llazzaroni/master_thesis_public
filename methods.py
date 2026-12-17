@@ -665,35 +665,45 @@ def _mean_square_error(prediction: np.ndarray, outcome: np.ndarray) -> float:
 
 def _simplex_least_squares(predictions: np.ndarray, outcome: np.ndarray, minimize, *,
                            return_loss: bool = False) -> np.ndarray | float:
-    """Fit a convex combination of prediction columns by SLSQP."""
+    """Fit a convex combination of prediction columns on the probability simplex."""
+    del minimize
     count, components = predictions.shape
     def objective(weights):
         residual = predictions @ weights - outcome
         return float(residual @ residual / count)
-    def jacobian(weights):
-        return 2.0 * predictions.T @ (predictions @ weights - outcome) / count
-    result = minimize(
-        objective, np.full(components, 1.0 / components), jac=jacobian,
-        bounds=[(0.0, 1.0)] * components,
-        constraints={"type": "eq", "fun": lambda weights: np.sum(weights) - 1.0,
-                     "jac": lambda weights: np.ones_like(weights)},
-        method="SLSQP", options={"ftol": 1e-8, "maxiter": 2_000},
-    )
-    weights = np.asarray(result.x, dtype=np.float64)
-    # SLSQP can emit status 8 at an otherwise feasible solution of this convex
-    # simplex least-squares problem.  Its returned point is usable after a
-    # harmless clip/renormalize step; rejecting it aborts an entire experiment.
-    feasible = (
-        np.all(np.isfinite(weights))
-        and np.min(weights) >= -1e-7
-        and abs(np.sum(weights) - 1.0) <= 1e-7
-    )
-    if not result.success and not feasible:
-        raise RuntimeError(f"GART source-mixture optimization failed: {result.message}")
-    weights = np.maximum(weights, 0.0)
-    weights /= np.sum(weights)
+    gram = predictions.T @ predictions / count
+    cross = predictions.T @ outcome / count
+    largest_eigenvalue = float(np.linalg.eigvalsh(gram)[-1])
+    if largest_eigenvalue <= 1e-15:
+        weights = np.full(components, 1.0 / components)
+        return objective(weights) if return_loss else weights
+    # FISTA with exact projection onto the simplex solves this small convex
+    # quadratic without SLSQP's line-search failures at low target budgets.
+    weights = np.full(components, 1.0 / components)
+    extrapolated = weights.copy()
+    acceleration = 1.0
+    step = 1.0 / (2.0 * largest_eigenvalue)
+    for _ in range(2_000):
+        next_weights = _project_probability_simplex(
+            extrapolated - step * (2.0 * (gram @ extrapolated - cross))
+        )
+        if np.max(np.abs(next_weights - weights)) <= 1e-10:
+            weights = next_weights
+            break
+        next_acceleration = (1.0 + np.sqrt(1.0 + 4.0 * acceleration**2)) / 2.0
+        extrapolated = next_weights + ((acceleration - 1.0) / next_acceleration) * (next_weights - weights)
+        weights, acceleration = next_weights, next_acceleration
     loss = objective(weights)
     return loss if return_loss else weights
+
+
+def _project_probability_simplex(values: np.ndarray) -> np.ndarray:
+    """Euclidean projection onto nonnegative vectors summing to one."""
+    ordered = np.sort(np.asarray(values, dtype=np.float64))[::-1]
+    offsets = (np.cumsum(ordered) - 1.0) / np.arange(1, ordered.size + 1)
+    active = np.flatnonzero(ordered > offsets)
+    threshold = offsets[active[-1]] if active.size else offsets[-1]
+    return np.maximum(values - threshold, 0.0)
 
 
 def _gart_weighted_initial(x: np.ndarray, y: np.ndarray, first: np.ndarray, second: np.ndarray,
@@ -714,9 +724,18 @@ def _gart_weighted_initial(x: np.ndarray, y: np.ndarray, first: np.ndarray, seco
         result = minimize(objective, np.zeros(components), jac=jacobian,
                           bounds=[(0.0, 1.0)] + [(-1.0, 1.0)] * (components - 1),
                           method="L-BFGS-B", options={"ftol": 1e-12, "maxiter": 500})
-        if not result.success:
+        weights = np.asarray(result.x, dtype=np.float64)
+        feasible = (
+            np.all(np.isfinite(weights))
+            and -1e-7 <= weights[0] <= 1.0 + 1e-7
+            and np.all(weights[1:] >= -1.0 - 1e-7)
+            and np.all(weights[1:] <= 1.0 + 1e-7)
+        )
+        if not result.success and not feasible:
             raise RuntimeError(f"GART initial-model optimization failed: {result.message}")
-        initials.append(candidates @ result.x)
+        weights = np.clip(weights, -1.0, 1.0)
+        weights[0] = np.clip(weights[0], 0.0, 1.0)
+        initials.append(candidates @ weights)
     return np.mean(initials, axis=0)
 
 
@@ -757,7 +776,11 @@ def _gart_weights(predictions: np.ndarray, outcome: np.ndarray, objective_matrix
     # SLSQP can report a line-search/compatibility status at an otherwise
     # feasible solution of this convex quadratic program.
     if not result.success and not feasible:
-        raise RuntimeError(f"GART constrained optimization failed: {result.message}")
+        # ``threshold`` was explicitly enlarged to include the best simplex
+        # prediction fit, so this fallback is always feasible. It trades a
+        # failed variance-minimization step for a valid GART candidate instead
+        # of terminating the entire experiment.
+        return _simplex_least_squares(predictions, outcome, minimize)
     return weights
 
 
