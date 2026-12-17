@@ -1,7 +1,7 @@
 python -m run_training \
   --experiment theoretical \
   --output-dir /cluster/scratch/llazzaroni/theretical_v3 \
-  --methods random_ridge \
+  --methods tradaboost_r2 \
   --seed 42 \
   --subset-seed 7
 

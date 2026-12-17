@@ -217,71 +217,6 @@ def target_only_ols(
     return fit_linear_regression(task.target_x, task.target_y, loss=loss, optimizer=optimizer)
 
 
-def feature_augmentation(
-    task: AdaptationTask,
-    *,
-    loss: LossName = "mse",
-    optimizer: OptimizerName = "pseudoinverse",
-) -> LinearModel:
-    """Fit Daumé III's supervised multi-domain feature-augmentation model.
-
-    The augmented design has one shared block, one block for each source
-    environment, and one target-specific block.  A row from environment ``e``
-    activates the shared block and its own environment block.  Target rows
-    activate the shared and target blocks.  A five-value ridge grid is chosen
-    by generalized cross-validation; the returned predictor is compressed to
-    ``w_shared + w_target``.
-    """
-    if loss != "mse":
-        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
-    if optimizer != "pseudoinverse":
-        raise ValueError(
-            f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available"
-        )
-    try:
-        from sklearn.linear_model import Ridge, RidgeCV
-    except ImportError as error:  # pragma: no cover
-        raise ImportError("feature_augmentation requires scikit-learn") from error
-
-    source_names = tuple(sorted(task.source_environments))
-    if not source_names:
-        raise ValueError("feature_augmentation requires at least one source environment")
-    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
-    dimension = target_x.shape[1]
-    # Block 0 is shared.  The final block is target-specific; blocks 1..K
-    # correspond to the K individually retained source environments.
-    target_block = len(source_names) + 1
-    total_dimension = (target_block + 1) * dimension
-
-    source_designs: list[np.ndarray] = []
-    source_outcomes: list[np.ndarray] = []
-    for source_block, source_name in enumerate(source_names, start=1):
-        environment = task.source_environments[source_name]
-        source_x, source_y = _validate_regression_data(environment.x, environment.y)
-        if source_x.shape[1] != dimension:
-            raise ValueError("All source and target environments must share a feature dimension")
-        design = np.zeros((source_x.shape[0], total_dimension), dtype=np.float64)
-        design[:, :dimension] = source_x
-        design[:, source_block * dimension:(source_block + 1) * dimension] = source_x
-        source_designs.append(design)
-        source_outcomes.append(source_y)
-
-    target_design = np.zeros((target_x.shape[0], total_dimension), dtype=np.float64)
-    target_design[:, :dimension] = target_x
-    target_design[:, target_block * dimension:(target_block + 1) * dimension] = target_x
-    source_design = np.concatenate(source_designs)
-    source_outcome = np.concatenate(source_outcomes)
-    full_design = np.concatenate((source_design, target_design))
-    full_outcome = np.concatenate((source_outcome, target_y))
-    alpha = _ridge_alpha(full_design, full_outcome, RidgeCV, num_alphas=5)
-    augmented_coefficients = Ridge(alpha=alpha, fit_intercept=False).fit(full_design, full_outcome).coef_
-    target_coefficients = (
-        augmented_coefficients[:dimension]
-        + augmented_coefficients[target_block * dimension:(target_block + 1) * dimension]
-    )
-    return LinearModel(coefficients=target_coefficients)
-
-
 def hypothesis_transfer_rls(
     task: AdaptationTask,
     *,
@@ -777,7 +712,6 @@ ALGORITHMS: Mapping[str, Algorithm] = {
     "source_only_ols": source_only_ols,
     "groupdro": groupdro,
     "target_only_ols": target_only_ols,
-    "feature_augmentation": feature_augmentation,
     "hypothesis_transfer_rls": hypothesis_transfer_rls,
     "gart": gart,
     "translasso": translasso,

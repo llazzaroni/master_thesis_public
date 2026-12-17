@@ -22,7 +22,7 @@ def main() -> None:
                         help="Directory for immutable, one-method-per-file loss artifacts.")
     parser.add_argument(
         "--methods", nargs="+",
-        default=["source_only_ols", "target_only_ols", "mixed_risk", "feature_augmentation"],
+        default=["source_only_ols", "target_only_ols", "mixed_risk"],
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--subset-seed", type=int, default=0)
