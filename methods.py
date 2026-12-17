@@ -217,6 +217,128 @@ def target_only_ols(
     return fit_linear_regression(task.target_x, task.target_y, loss=loss, optimizer=optimizer)
 
 
+def pseudo_lasso_centered(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Centered Pseudo-Lasso from the existing causal-chamber implementation.
+
+    Stable source coefficients define a sparse centre.  A target-only sklearn
+    ``LassoCV`` correction is then allowed on every feature, including the
+    centred coordinates.  The root framework deliberately uses no intercept.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    from causal_chamber.estimators import screen_sources
+    from sklearn.linear_model import LassoCV
+    from sklearn.model_selection import KFold
+
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_data = []
+    for name in sorted(task.source_environments):
+        environment = task.source_environments[name]
+        source_x, source_y = _validate_regression_data(environment.x, environment.y)
+        if source_x.shape[1] != target_x.shape[1]:
+            raise ValueError("All source and target environments must share a feature dimension")
+        source_data.append((source_x, source_y))
+    if not source_data:
+        raise ValueError("pseudo_lasso_centered requires at least one source environment")
+    entropy = f"pseudo-lasso-centered:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    screen = screen_sources(source_data, fit_intercept=False)
+    centre = np.zeros(target_x.shape[1], dtype=np.float64)
+    centre[screen.invariant_support] = screen.mean_coefficients[screen.invariant_support]
+    residual = target_y - target_x @ centre
+    lambda_max = float(np.max(np.abs(target_x.T @ residual / target_x.shape[0]), initial=0.0))
+    if lambda_max == 0.0:
+        return LinearModel(coefficients=centre)
+    alphas = lambda_max * np.array((1.0, .3, .1, .03, .01, .003, .001))
+    folds = KFold(n_splits=min(5, target_x.shape[0]), shuffle=True, random_state=seed % 2**32)
+    correction = LassoCV(
+        alphas=alphas, cv=folds, fit_intercept=False, max_iter=20_000,
+    ).fit(target_x, residual)
+    return LinearModel(coefficients=centre + np.asarray(correction.coef_, dtype=np.float64))
+
+
+def stability_centered_elastic_net(
+    task: AdaptationTask,
+    *,
+    loss: LossName = "mse",
+    optimizer: OptimizerName = "pseudoinverse",
+) -> LinearModel:
+    """Target-CV elastic-net version of the ICU stability-centred estimator.
+
+    Separately fitted source coefficients provide a coordinatewise-median,
+    robust centre.  The target subset then fits an elastic-net correction
+    around that centre.  Target columns are scaled to unit empirical RMS, so
+    the penalty acts on comparable coefficient changes.  ``ElasticNetCV``
+    selects both the penalty and the L1/L2 balance by deterministic five-fold
+    target validation.
+
+    The ICU implementation additionally used reliability-weighted penalties
+    and a bespoke coordinate-descent solver.  sklearn's ``ElasticNetCV`` has
+    a common penalty, so this reusable implementation retains the stable
+    source centre while using sklearn's validated elastic-net fit.
+    """
+    if loss != "mse":
+        raise ValueError(f"Unsupported loss {loss!r}; only 'mse' is available")
+    if optimizer != "pseudoinverse":
+        raise ValueError(f"Unsupported optimizer {optimizer!r}; only 'pseudoinverse' is available")
+    from sklearn.linear_model import ElasticNetCV
+    from sklearn.model_selection import KFold
+
+    target_x, target_y = _validate_regression_data(task.target_x, task.target_y)
+    source_coefficients = []
+    for name in sorted(task.source_environments):
+        environment = task.source_environments[name]
+        source_x, source_y = _validate_regression_data(environment.x, environment.y)
+        if source_x.shape[1] != target_x.shape[1]:
+            raise ValueError("All source and target environments must share a feature dimension")
+        source_coefficients.append(np.linalg.pinv(source_x) @ source_y)
+    if not source_coefficients:
+        raise ValueError("stability_centered_elastic_net requires at least one source environment")
+
+    centre = np.median(np.stack(source_coefficients), axis=0)
+    residual = target_y - target_x @ centre
+    scale = np.sqrt(np.mean(target_x ** 2, axis=0))
+    scale[scale < 1e-12] = 1.0
+    standardized_x = target_x / scale
+    gradient_max = float(np.max(
+        np.abs(standardized_x.T @ residual / target_x.shape[0]), initial=0.0
+    ))
+    if gradient_max == 0.0:
+        return LinearModel(coefficients=centre)
+
+    entropy = (
+        f"stability-centered-elastic-net:{task.target_name}:{task.budget}:"
+        f"{task.subset_number}:{task.target_indices.tolist()}"
+    )
+    seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
+    folds = min(5, target_x.shape[0])
+    if folds < 2:
+        # CV is undefined for one point; this is the only meaningful
+        # target-data fit in that degenerate case.
+        return LinearModel(coefficients=centre + np.linalg.pinv(target_x) @ residual)
+    l1_ratios = np.array((.1, .3, .5, .7, .9, .95, .99))
+    # The common alpha grid must include the zero-correction threshold for
+    # the smallest L1 ratio as well as much weaker regularization.
+    alphas = gradient_max / np.min(l1_ratios) * np.array((1.0, .3, .1, .03, .01, .003, .001))
+    correction = ElasticNetCV(
+        l1_ratio=l1_ratios,
+        alphas=alphas,
+        cv=KFold(n_splits=folds, shuffle=True, random_state=seed % 2**32),
+        fit_intercept=False,
+        max_iter=20_000,
+    ).fit(standardized_x, residual)
+    return LinearModel(
+        coefficients=centre + np.asarray(correction.coef_, dtype=np.float64) / scale
+    )
+
+
 def hypothesis_transfer_rls(
     task: AdaptationTask,
     *,
@@ -395,8 +517,7 @@ def random_ridge(
             raise ValueError("All source and target environments must share a feature dimension")
         alpha = _ridge_alpha(x_source, y_source, RidgeCV)
         source_betas.append(Ridge(alpha=alpha, fit_intercept=False).fit(x_source, y_source).coef_)
-    target_alpha = _ridge_alpha(target_x, target_y, RidgeCV)
-    target_out_of_fold = _ridge_out_of_fold_predictions(target_x, target_y, target_alpha, Ridge, task)
+    target_alpha, target_out_of_fold = _ridge_target_cv_predictions(target_x, target_y, Ridge, task)
     prediction_columns = [target_out_of_fold]
     prediction_columns.extend(target_x @ beta for beta in source_betas)
     weights = np.linalg.pinv(np.column_stack(prediction_columns)) @ target_y
@@ -404,29 +525,40 @@ def random_ridge(
     return LinearModel(coefficients=np.column_stack((target_beta, *source_betas)) @ weights)
 
 
-def _ridge_alpha(x: np.ndarray, y: np.ndarray, RidgeCV, *, num_alphas: int = 31) -> float:
-    """Tune a scale-aware ridge penalty by deterministic generalized CV."""
+def _ridge_penalty_grid(x: np.ndarray, *, num_alphas: int) -> np.ndarray:
+    """Return a scale-adaptive ridge grid in sklearn's objective convention."""
     scale = float(np.trace(x.T @ x) / x.shape[1])
     scale = scale if np.isfinite(scale) and scale > 0 else 1.0
-    alphas = scale * np.logspace(-7, 5, num_alphas)
+    return scale * np.logspace(-7, 5, num_alphas)
+
+
+def _ridge_alpha(x: np.ndarray, y: np.ndarray, RidgeCV, *, num_alphas: int = 31) -> float:
+    """Tune a scale-aware ridge penalty by deterministic generalized CV."""
+    alphas = _ridge_penalty_grid(x, num_alphas=num_alphas)
     return float(RidgeCV(alphas=alphas, fit_intercept=False, gcv_mode="svd").fit(x, y).alpha_)
 
 
-def _ridge_out_of_fold_predictions(x: np.ndarray, y: np.ndarray, alpha: float, Ridge,
-                                   task: AdaptationTask) -> np.ndarray:
-    """Target-only cross-fitted ridge predictions for empirical weight fitting."""
+def _ridge_target_cv_predictions(x: np.ndarray, y: np.ndarray, Ridge,
+                                 task: AdaptationTask) -> tuple[float, np.ndarray]:
+    """Select target ridge penalty and return its five-fold OOF predictions."""
     count = x.shape[0]
     folds = min(5, count)
     entropy = f"random_ridge:{task.target_name}:{task.budget}:{task.subset_number}:{task.target_indices.tolist()}"
     seed = int.from_bytes(hashlib.sha256(entropy.encode()).digest()[:8], "big")
     permutation = np.random.default_rng(seed).permutation(count)
-    result = np.empty(count, dtype=np.float64)
-    for validation in np.array_split(permutation, folds):
-        train_mask = np.ones(count, dtype=bool)
-        train_mask[validation] = False
-        model = Ridge(alpha=alpha, fit_intercept=False).fit(x[train_mask], y[train_mask])
-        result[validation] = model.predict(x[validation])
-    return result
+    validation_folds = np.array_split(permutation, folds)
+    alphas = _ridge_penalty_grid(x, num_alphas=5)
+    predictions = np.empty((count, len(alphas)), dtype=np.float64)
+    losses = np.empty(len(alphas), dtype=np.float64)
+    for alpha_index, alpha in enumerate(alphas):
+        for validation in validation_folds:
+            train_mask = np.ones(count, dtype=bool)
+            train_mask[validation] = False
+            model = Ridge(alpha=float(alpha), fit_intercept=False).fit(x[train_mask], y[train_mask])
+            predictions[validation, alpha_index] = model.predict(x[validation])
+        losses[alpha_index] = _mean_square_error(predictions[:, alpha_index], y)
+    selected = int(np.argmin(losses))
+    return float(alphas[selected]), predictions[:, selected]
 
 
 def _translasso_target_split(task: AdaptationTask) -> tuple[np.ndarray, np.ndarray]:
@@ -712,6 +844,8 @@ ALGORITHMS: Mapping[str, Algorithm] = {
     "source_only_ols": source_only_ols,
     "groupdro": groupdro,
     "target_only_ols": target_only_ols,
+    "pseudo_lasso_centered": pseudo_lasso_centered,
+    "stability_centered_elastic_net": stability_centered_elastic_net,
     "hypothesis_transfer_rls": hypothesis_transfer_rls,
     "gart": gart,
     "translasso": translasso,

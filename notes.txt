@@ -1,27 +1,17 @@
 python -m run_training \
   --experiment theoretical \
   --output-dir /cluster/scratch/llazzaroni/theretical_v3 \
-  --methods tradaboost_r2 \
+  --methods random_ridge \
   --seed 42 \
   --subset-seed 7
 
-source_only_ols target_only_ols groupdro feature_augmentation mixed_risk hypothesis_transfer_rls gart translasso random_ridge tradaboost_r2
+source_only_ols target_only_ols groupdro mixed_risk hypothesis_transfer_rls gart translasso random_ridge pseudo_lasso_centered tradaboost_r2
 
 python -m run_scoring \
   --experiment theoretical \
-  --loss-file results/theoretical_v3/losses.npz \
-  --metadata-file results/theoretical_v3/losses.metadata.json \
-  --score-file results/theoretical_v3/scores.json \
-  --aggregate-file results/theoretical_v3/aggregate_scores.json \
-  --bootstrap-replicates 500 \
-  --seed 42
-
-python -m run_scoring \
-  --experiment theoretical \
-  --loss-dir results/theoretical_v3/losses \
-  --methods gart \
-  --score-file results/theoretical_v3/scores.json \
-  --aggregate-file results/theoretical_v3/aggregate_scores.json \
+  --loss-dir /cluster/scratch/llazzaroni/theretical_v3 \
+  --score-file /cluster/scratch/llazzaroni/theretical_v3/scores.json \
+  --aggregate-file /cluster/scratch/llazzaroni/theretical_v3/aggregate_scores.json \
   --bootstrap-replicates 500 \
   --seed 42
 

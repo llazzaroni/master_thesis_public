@@ -45,6 +45,16 @@ headered numeric CSV files through `--experiment csv`.
   source-only held-out worst-group loss.  Like source-only OLS, it is fitted
   once per target environment and reused at all target budgets and subsets.
 - `target_only_ols`: OLS on the selected labelled target rows.
+- `pseudo_lasso_centered`: multi-source centered Pseudo-Lasso.  It screens
+  stable source coefficients to form a centre, then fits an all-feature Lasso
+  target correction with deterministic five-fold target-subset `LassoCV` and
+  no intercept for compatibility here.
+- `stability_centered_elastic_net`: elastic-net counterpart of the ICU
+  stability-centred estimator. It uses the coordinatewise median of the
+  separately fitted source coefficients as a robust centre, then fits a
+  standardized target correction with deterministic five-fold `ElasticNetCV`,
+  jointly selecting the penalty and L1/L2 balance. This reusable version does
+  not carry over the ICU-specific reliability-weighted custom solver.
 - `mixed_risk`: the population-tuned synthetic-only mixed-risk estimator.  It
   raises `NotImplementedError` in general CSV experiments until a
   data-driven tuning rule is added.
@@ -64,8 +74,9 @@ headered numeric CSV files through `--experiment csv`.
   Q-aggregation on a held-out deterministic target split.  Unlike the OLS
   methods, it uses scikit-learn Lasso and Lasso cross-validation internally.
 - `random_ridge`: multi-source random-coefficient ridge transfer.  It fits a
-  separately tuned ridge model per environment and learns unconstrained source
-  and target mixing weights from cross-fitted target prediction risk.  The
+  source-GCV-tuned ridge model per source and a five-fold target-CV ridge model;
+  it learns unconstrained source and target mixing weights from cross-fitted
+  target prediction risk.  The
   paper's population-optimal weights require externally supplied random-effect
   variances and genetic correlations, which are not assumed by this general
   data interface.
