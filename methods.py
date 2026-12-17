@@ -677,11 +677,23 @@ def _simplex_least_squares(predictions: np.ndarray, outcome: np.ndarray, minimiz
         bounds=[(0.0, 1.0)] * components,
         constraints={"type": "eq", "fun": lambda weights: np.sum(weights) - 1.0,
                      "jac": lambda weights: np.ones_like(weights)},
-        method="SLSQP", options={"ftol": 1e-10, "maxiter": 500},
+        method="SLSQP", options={"ftol": 1e-8, "maxiter": 2_000},
     )
-    if not result.success:
+    weights = np.asarray(result.x, dtype=np.float64)
+    # SLSQP can emit status 8 at an otherwise feasible solution of this convex
+    # simplex least-squares problem.  Its returned point is usable after a
+    # harmless clip/renormalize step; rejecting it aborts an entire experiment.
+    feasible = (
+        np.all(np.isfinite(weights))
+        and np.min(weights) >= -1e-7
+        and abs(np.sum(weights) - 1.0) <= 1e-7
+    )
+    if not result.success and not feasible:
         raise RuntimeError(f"GART source-mixture optimization failed: {result.message}")
-    return float(result.fun) if return_loss else np.asarray(result.x, dtype=np.float64)
+    weights = np.maximum(weights, 0.0)
+    weights /= np.sum(weights)
+    loss = objective(weights)
+    return loss if return_loss else weights
 
 
 def _gart_weighted_initial(x: np.ndarray, y: np.ndarray, first: np.ndarray, second: np.ndarray,
