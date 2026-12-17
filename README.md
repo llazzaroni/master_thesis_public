@@ -143,6 +143,19 @@ If the per-response score files already exist, recreate only the pooled score
 and aggregate artifacts without bootstrapping again by adding `--combine-only`
 to that command.
 
+Render all response-specific relative-MSE plots plus one pooled set of score
+distributions and aggregate bars with:
+
+```bash
+python -m run_plots \
+  --experiment causal_chamber \
+  --response all \
+  --loss-dir /cluster/scratch/llazzaroni/causal_chamber \
+  --score-file /cluster/scratch/llazzaroni/causal_chamber \
+  --aggregate-file /cluster/scratch/llazzaroni/causal_chamber \
+  --output-dir /cluster/scratch/llazzaroni/causal_chamber
+```
+
 To train all three response tasks sequentially in one command, use
 `--response all` and make `--output-dir` their common parent. Artifacts are
 written beneath `<output-dir>/<response>/losses/` to prevent task-name
