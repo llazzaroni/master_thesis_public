@@ -118,6 +118,23 @@ separate output directory but the same split manifest. Scoring and plotting
 then use `--experiment causal_chamber` with the usual loss, score, aggregate,
 and output paths.
 
+To train all three response tasks sequentially in one command, use
+`--response all` and make `--output-dir` their common parent. Artifacts are
+written beneath `<output-dir>/<response>/losses/` to prevent task-name
+collisions:
+
+```bash
+python -m run_training \
+  --experiment causal_chamber \
+  --data-dir /cluster/scratch/llazzaroni/causal_chamber_data/lt_interventions_standard_v1 \
+  --response all \
+  --split-file results/causal_chamber/splits.json \
+  --output-dir results/causal_chamber \
+  --methods source_only_ols target_only_ols pseudo_lasso_centered \
+  --seed 42 \
+  --subset-seed 7
+```
+
 ### Theoretical linear-Gaussian example
 
 Train the default theoretical methods and save separate loss artifacts:

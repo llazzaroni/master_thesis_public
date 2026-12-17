@@ -1,7 +1,7 @@
 python -m run_training \
   --experiment theoretical \
   --output-dir /cluster/scratch/llazzaroni/theretical_v3 \
-  --methods pseudo_lasso_centered \
+  --methods best_source_ols \
   --seed 42 \
   --subset-seed 7
 
@@ -12,7 +12,7 @@ python -m run_scoring \
   --loss-dir /cluster/scratch/llazzaroni/theretical_v3 \
   --score-file /cluster/scratch/llazzaroni/theretical_v3/scores.json \
   --aggregate-file /cluster/scratch/llazzaroni/theretical_v3/aggregate_scores.json \
-  --methods tradaboost_r2 \
+  --methods best_source_ols \
   --bootstrap-replicates 500 \
   --seed 42
 

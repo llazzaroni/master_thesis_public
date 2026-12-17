@@ -33,8 +33,8 @@ def main() -> None:
     parser.add_argument("--n-subsets", type=int, default=5)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--target-column")
-    parser.add_argument("--response", choices=("ir_1", "ir_2", "ir_3"),
-                        help="Causal Chamber response column.")
+    parser.add_argument("--response", nargs="+", choices=("ir_1", "ir_2", "ir_3", "all"),
+                        help="Causal Chamber response column(s), or 'all'.")
     parser.add_argument("--split-file", type=Path)
     parser.add_argument("--train-fraction", type=float, default=.8)
     parser.add_argument("--num-beta0-draws", type=int, default=20)
@@ -87,29 +87,16 @@ def main() -> None:
     else:
         if args.data_dir is None or args.response is None:
             parser.error("--experiment causal_chamber requires --data-dir and --response")
-        test = load_causal_chamber_test_environments(
-            args.data_dir, args.response, split_file=args.split_file,
-            seed=args.seed, train_fraction=args.train_fraction,
-        )
-        train = load_causal_chamber_train_environments(
-            args.data_dir, args.response, split_file=args.split_file,
-            seed=args.seed, train_fraction=args.train_fraction,
-        )
-        metadata = {
-            "experiment": "causal_chamber", "response": args.response,
-            "seed": args.seed, "subset_seed": args.subset_seed,
-            "train_fraction": args.train_fraction, "max_rows_per_environment": 1000,
-        }
-        evaluations = run_experiment(
-            iter_adaptation_tasks(train, n_subsets=args.n_subsets, seed=args.subset_seed),
-            test, args.methods,
-        )
-        destinations = [args.output_file] if args.output_file is not None else [args.output_dir / f"{method}.npz" for method in args.methods]
-        for destination, method in zip(destinations, args.methods if args.output_dir is not None else [None], strict=True):
-            saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]
-            save_experiment(destination, saved, loss="mse", optimizer="pseudoinverse")
-            _write_metadata(destination, metadata)
-            print(f"Saved loss artifact to {destination}.")
+        if "all" in args.response and len(args.response) != 1:
+            parser.error("--response all cannot be combined with individual responses")
+        responses = ("ir_1", "ir_2", "ir_3") if args.response == ["all"] else tuple(args.response)
+        if len(responses) > 1 and args.output_file is not None:
+            parser.error("Multiple Causal Chamber responses require --output-dir, not --output-file")
+        for response in responses:
+            _run_causal_chamber_response(
+                args, response,
+                response_output_dir=(args.output_dir / response / "losses") if len(responses) > 1 else args.output_dir,
+            )
 
 
 def _write_metadata(loss_file: Path, metadata: dict) -> None:
@@ -117,6 +104,41 @@ def _write_metadata(loss_file: Path, metadata: dict) -> None:
     loss_file.with_suffix(".metadata.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
     )
+
+
+def _run_causal_chamber_response(args: argparse.Namespace, response: str,
+                                 response_output_dir: Path | None) -> None:
+    """Train one response; multi-response runs call this with isolated paths."""
+    print(f"Preparing Causal Chamber response {response}...", flush=True)
+    test = load_causal_chamber_test_environments(
+        args.data_dir, response, split_file=args.split_file,
+        seed=args.seed, train_fraction=args.train_fraction,
+    )
+    train = load_causal_chamber_train_environments(
+        args.data_dir, response, split_file=args.split_file,
+        seed=args.seed, train_fraction=args.train_fraction,
+    )
+    metadata = {
+        "experiment": "causal_chamber", "response": response,
+        "seed": args.seed, "subset_seed": args.subset_seed,
+        "train_fraction": args.train_fraction, "max_rows_per_environment": 1000,
+    }
+    evaluations = run_experiment(
+        iter_adaptation_tasks(train, n_subsets=args.n_subsets, seed=args.subset_seed),
+        test, args.methods,
+    )
+    destinations = (
+        [args.output_file]
+        if args.output_file is not None
+        else [response_output_dir / f"{method}.npz" for method in args.methods]
+    )
+    for destination, method in zip(
+        destinations, args.methods if response_output_dir is not None else [None], strict=True,
+    ):
+        saved = evaluations if method is None else [item for item in evaluations if item.method_name == method]
+        save_experiment(destination, saved, loss="mse", optimizer="pseudoinverse")
+        _write_metadata(destination, metadata)
+        print(f"Saved loss artifact to {destination}.")
 
 
 if __name__ == "__main__":
